@@ -393,7 +393,10 @@ async def phone_loop(hub: Hub, args):
                 await asyncio.Event().wait()  # restarted by pair_phone / set_source
             hub.set_status("connecting", "Phone")
             try:
-                async with session.ws_connect(hub.settings.live_url(), heartbeat=30) as ws:
+                # The relay token marks this as pulseSSS, so the relay's scraper protection leaves it alone.
+                token = hub.settings.web.get("token")
+                auth = {"Authorization": f"Bearer {token}"} if token else None
+                async with session.ws_connect(hub.settings.live_url(), heartbeat=30, headers=auth) as ws:
                     backoff = 5
                     hub.set_status("waiting", "Phone")
                     async for msg in ws:

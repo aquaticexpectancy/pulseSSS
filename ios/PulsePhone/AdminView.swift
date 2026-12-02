@@ -15,6 +15,7 @@ struct AdminView: View {
                 delay
                 override
                 nowPlaying
+                scrapers
                 tools
                 log
             }
@@ -22,6 +23,7 @@ struct AdminView: View {
             .background(Look.bg.ignoresSafeArea())
             .font(Look.mono(13))
             .tint(Look.text)
+            .onAppear { relay.loadShield() }
             .navigationTitle("admin")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -91,6 +93,50 @@ struct AdminView: View {
             }
         } header: { header("now playing") } footer: {
             footer("soundcloud doesn't let other apps see what it's playing, so type it here. it's sent with every reading.")
+        }
+    }
+
+    private var scrapers: some View {
+        Section {
+            if let shield = relay.shield {
+                Picker("scrapers", selection: Binding(get: { shield.scrapers }, set: { relay.setScrapers($0) })) {
+                    Text("off").tag("off")
+                    Text("fake").tag("fake")
+                    Text("block").tag("block")
+                }
+                .pickerStyle(.segmented)
+                Toggle("honeypot", isOn: Binding(get: { shield.honeypot }, set: { relay.setHoneypot($0) }))
+                row("fooled right now", "\(shield.decoys)")
+                if shield.honeypot {
+                    row("caught", "\(shield.trapped.count)")
+                    ForEach(shield.trapped) { trap in
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack {
+                                Text(trap.ip)
+                                Spacer()
+                                Text(trap.country).foregroundColor(Look.dim)
+                            }
+                            Text("\(trap.hits) hits · last \(trap.at.formatted(.relative(presentation: .named)))")
+                                .font(Look.mono(11)).foregroundColor(Look.dim)
+                            Text(trap.ua.isEmpty ? "no user agent" : trap.ua)
+                                .font(Look.mono(11)).foregroundColor(Look.dim).lineLimit(2)
+                        }
+                        .textSelection(.enabled)
+                    }
+                    if !shield.trapped.isEmpty {
+                        Button("clear caught list") { relay.clearTrapped() }
+                    }
+                }
+                Button("refresh") { relay.loadShield() }
+            } else {
+                Text(relay.shieldError ?? "loading...").foregroundColor(Look.dim)
+                Button("try again") { relay.loadShield() }
+            }
+            if relay.shield != nil, let error = relay.shieldError {
+                Text(error).foregroundColor(Look.text)
+            }
+        } header: { header("scrapers") } footer: {
+            footer("fake: scripts and bots reading your feed get a made-up heart rate that looks real. block: they get nothing. honeypot: a hidden link only bots follow. anyone who opens it is caught for 7 days and gets fake data everywhere (nothing, if block is on).")
         }
     }
 

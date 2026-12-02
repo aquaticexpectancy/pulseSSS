@@ -7,6 +7,15 @@
 //   https://forbandelse.com/embed.js  drop-in script for any page
 //   https://forbandelse.com/widget    bare pulse page for iframes
 //   POST https://forbandelse.com/push the pulseSSS Phone app (Authorization: Bearer <phone key>)
+//   POST https://forbandelse.com/settings  the phone app's admin panel: scraper mode and honeypot
+//
+// Scrapers (set from the phone's admin panel, off by default):
+//   Requests to /now and /live that look scripted (bot user agent, no browser headers, or a page on
+//   another site) count as scrapers. "fake" serves them a made-up heart rate that looks real; "block"
+//   refuses them. pulseSSS on the PC sends PUSH_TOKEN on /live and is never treated as one.
+//   Honeypot: a hidden link on the site and paths robots.txt forbids. Only bots open them; their IP is
+//   caught for 7 days and gets fake data (or nothing, in block mode) everywhere.
+//   ALLOWED_ORIGINS (comma-separated, e.g. "https://myblog.com") lists other sites allowed to embed.
 //
 // Sources, in priority order:
 //   1. pulseSSS on the PC (direct Bluetooth, no middleman)
@@ -26,6 +35,7 @@ interface Env {
   PUSH_TOKEN: string;
   PULSOID_TOKEN?: string;  // optional fallback; token with data:heart_rate:read
   PULSOID_URL?: string;    // override for local testing
+  ALLOWED_ORIGINS?: string; // other sites allowed to embed, comma-separated origins
 }
 
 type Reading = { bpm: number | null; t: number; online: boolean };
@@ -44,6 +54,51 @@ const PHONE_EVERY_IDLE = 15;
 
 export type PushResult = { ok: boolean; viewers: number; every: number };
 
+// ---------- scrapers ----------
+type ScraperMode = "off" | "fake" | "block";
+type Shield = { scrapers: ScraperMode; honeypot: boolean };
+type Trap = { at: number; until: number; hits: number; ua: string; country: string };
+/** Who's asking, worked out by the Worker and passed to the Durable Object. */
+type Visitor = { ip: string; ua: string; country: string; scripted: boolean; trusted: boolean };
+export type ShieldResult = Shield & {
+  decoys: number;
+  trapped: { ip: string; at: number; hits: number; ua: string; country: string }[];
+};
+
+const SHIELD_DEFAULT: Shield = { scrapers: "off", honeypot: false };
+const TRAP_MS = 7 * 24 * 3600_000;   // a caught IP stays caught this long
+const TRAP_SAVE_MS = 60_000;         // persist repeat hits at most this often (storage writes cost)
+const TRAP_MAX = 500;
+const TRAP_PATHS = new Set(["/api/v1/live.json", "/api/heartrate"]);
+const BOT_UA = /curl|wget|\bnode\b|deno|\bbun\/|python|httpx|aiohttp|requests|urllib|node-fetch|undici|axios|go-http|okhttp|java\/|libwww|scrapy|httpclient|headless|phantom|puppeteer|playwright|selenium|postman|insomnia|powershell|^$/i;
+
+/** A believable heart rate that drifts smoothly over minutes. The same at a given moment for everyone. */
+function fakeBpm(now = Date.now()): number {
+  const t = now / 1000;
+  const wobble = ((Math.floor(t / 2) * 2654435761) >>> 0) % 3 - 1;  // ±1, steady for 2 s
+  return Math.round(78 + 9 * Math.sin(t / 211) + 5 * Math.sin(t / 47 + 1.3) + 2.5 * Math.sin(t / 9 + 0.7)) + wobble;
+}
+
+function fakeSnapshot(): Snapshot {
+  return { type: "pulse", bpm: fakeBpm(), online: true, age: 300 + (Date.now() % 1400), via: "pc" };
+}
+
+function originAllowed(origin: string, url: URL, env: Env): boolean {
+  let host: string;
+  try { host = new URL(origin).host; } catch { return false; }
+  if (host === url.host) return true;
+  return (env.ALLOWED_ORIGINS ?? "").split(",").map(s => s.trim()).filter(Boolean).includes(origin);
+}
+
+/** Does this request look like a script rather than someone's browser on the site? */
+function looksScripted(request: Request, url: URL, env: Env, websocket: boolean): boolean {
+  if (BOT_UA.test(request.headers.get("User-Agent") ?? "")) return true;
+  const origin = request.headers.get("Origin");
+  if (origin) return !originAllowed(origin, url, env);
+  if (websocket) return true;                       // browsers always send Origin on WebSockets
+  return !request.headers.get("Sec-Fetch-Mode");    // browsers send Sec-Fetch-*; scripts rarely do
+}
+
 async function sha256(text: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
@@ -61,6 +116,10 @@ export class Pulse extends DurableObject<Env> {
   private phone: Reading | null = null;              // null = not loaded from storage yet
   private phoneSaved = 0;
   private phoneKeyHash: string | undefined | null = null;
+  // Scraper settings and the honeypot's catch, loaded from storage on first use.
+  private shield: Shield | null = null;
+  private trapped: Record<string, Trap> | null = null;
+  private trapSaved = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -124,6 +183,14 @@ export class Pulse extends DurableObject<Env> {
     const text = JSON.stringify(msg);
     for (const ws of this.viewers(except)) {
       try { ws.send(text); } catch { /* closing */ }
+    }
+    // Scrapers in fake mode get a made-up number whenever real viewers get an update.
+    const decoys = this.ctx.getWebSockets("decoy").filter(ws => ws !== except);
+    if (decoys.length) {
+      const fake = JSON.stringify(fakeSnapshot());
+      for (const ws of decoys) {
+        try { ws.send(fake); } catch { /* closing */ }
+      }
     }
   }
 
@@ -252,11 +319,15 @@ export class Pulse extends DurableObject<Env> {
   }
 
   /** A reading (or null = stopped) from the phone app. `keyHash` is sha256 of its bearer key. */
-  async push(keyHash: string, bpm: number | null): Promise<PushResult | null> {
+  private async phoneKeyOk(keyHash: string): Promise<boolean> {
     const want = await this.phoneKey();
     const enc = new TextEncoder();
     const a = enc.encode(keyHash), b = enc.encode(want ?? "");
-    if (!want || a.byteLength !== b.byteLength || !crypto.subtle.timingSafeEqual(a, b)) return null;
+    return !!want && a.byteLength === b.byteLength && crypto.subtle.timingSafeEqual(a, b);
+  }
+
+  async push(keyHash: string, bpm: number | null): Promise<PushResult | null> {
+    if (!(await this.phoneKeyOk(keyHash))) return null;
 
     await this.loadPhone();
     const wasLive = this.phoneLive();
@@ -279,6 +350,94 @@ export class Pulse extends DurableObject<Env> {
     return { ok: true, viewers, every: viewers > 0 ? PHONE_EVERY_WATCHED : PHONE_EVERY_IDLE };
   }
 
+  // ---------- scrapers and honeypot ----------
+  private async loadShield(): Promise<Shield> {
+    if (this.shield === null) this.shield = { ...SHIELD_DEFAULT, ...(await this.ctx.storage.get<Shield>("shield")) };
+    return this.shield;
+  }
+
+  private async loadTrapped(): Promise<Record<string, Trap>> {
+    if (this.trapped === null) {
+      this.trapped = (await this.ctx.storage.get<Record<string, Trap>>("trapped")) ?? {};
+      const now = Date.now();
+      for (const [ip, t] of Object.entries(this.trapped)) if (t.until < now) delete this.trapped[ip];
+    }
+    return this.trapped;
+  }
+
+  /** What a visitor to /now or /live gets: the real feed, a fake one, or nothing. */
+  private async actionFor(v: Visitor): Promise<"real" | "fake" | "block"> {
+    if (v.trusted) return "real";
+    const shield = await this.loadShield();
+    if (shield.honeypot && v.ip) {
+      const t = (await this.loadTrapped())[v.ip];
+      if (t && t.until > Date.now()) return shield.scrapers === "block" ? "block" : "fake";
+    }
+    if (v.scripted && shield.scrapers !== "off") {
+      console.log(`scraper (${shield.scrapers}): ${v.ip} ${v.country} ${v.ua.slice(0, 80)}`);
+      return shield.scrapers;
+    }
+    return "real";
+  }
+
+  async nowFor(v: Visitor): Promise<Snapshot | "block"> {
+    const action = await this.actionFor(v);
+    if (action === "block") return "block";
+    if (action === "fake") return fakeSnapshot();
+    return this.snapshot();
+  }
+
+  /** Someone opened a honeypot path. Returns null when the honeypot is off (the path is a plain 404). */
+  async trap(v: Visitor): Promise<Snapshot | null> {
+    const shield = await this.loadShield();
+    if (!shield.honeypot || v.trusted || !v.ip) return null;
+    const trapped = await this.loadTrapped();
+    const now = Date.now();
+    const old = trapped[v.ip];
+    trapped[v.ip] = {
+      at: now, until: now + TRAP_MS, hits: (old?.hits ?? 0) + 1,
+      ua: v.ua.slice(0, 120), country: v.country,
+    };
+    if (!old) console.log(`honeypot caught ${v.ip} ${v.country} ${v.ua.slice(0, 80)}`);
+    const ips = Object.keys(trapped);
+    if (ips.length > TRAP_MAX) {
+      ips.sort((a, b) => trapped[a].at - trapped[b].at);
+      for (const ip of ips.slice(0, ips.length - TRAP_MAX)) delete trapped[ip];
+    }
+    if (!old || now - this.trapSaved > TRAP_SAVE_MS) {
+      this.trapSaved = now;
+      await this.ctx.storage.put("trapped", trapped);
+    }
+    return fakeSnapshot();
+  }
+
+  /** The phone's admin panel: read and change the scraper settings. */
+  async settings(keyHash: string, change: { scrapers?: unknown; honeypot?: unknown; clearTrapped?: unknown })
+    : Promise<ShieldResult | null> {
+    if (!(await this.phoneKeyOk(keyHash))) return null;
+    const shield = await this.loadShield();
+    const trapped = await this.loadTrapped();
+    let dirty = false;
+    if (change.scrapers === "off" || change.scrapers === "fake" || change.scrapers === "block") {
+      shield.scrapers = change.scrapers;
+      dirty = true;
+    }
+    if (typeof change.honeypot === "boolean") {
+      shield.honeypot = change.honeypot;
+      dirty = true;
+    }
+    if (dirty) await this.ctx.storage.put("shield", shield);
+    if (change.clearTrapped === true) {
+      this.trapped = {};
+      await this.ctx.storage.put("trapped", {});
+    }
+    const list = Object.entries(this.trapped ?? trapped)
+      .map(([ip, t]) => ({ ip, at: t.at, hits: t.hits, ua: t.ua, country: t.country }))
+      .sort((a, b) => b.at - a.at)
+      .slice(0, 50);
+    return { ...shield, decoys: this.ctx.getWebSockets("decoy").length, trapped: list };
+  }
+
   async alarm() {
     await this.loadPhone();
     if (this.phone?.online) {
@@ -297,13 +456,26 @@ export class Pulse extends DurableObject<Env> {
 
   // ---------- WebSocket lifecycle ----------
   async fetch(request: Request): Promise<Response> {
-    const role = new URL(request.url).pathname === "/source" ? "source" : "viewer";
+    let role: "source" | "viewer" | "decoy" = new URL(request.url).pathname === "/source" ? "source" : "viewer";
+    if (role === "viewer") {
+      // The Worker always sets this header (overwriting anything the client sent).
+      let v: Visitor;
+      try { v = JSON.parse(request.headers.get("X-Pulse-Visitor") ?? ""); } catch { return new Response("Bad request", { status: 400 }); }
+      const action = await this.actionFor(v);
+      if (action === "block") return new Response("Forbidden", { status: 403 });
+      if (action === "fake") role = "decoy";
+    }
     const [client, server] = Object.values(new WebSocketPair());
     if (role === "source") {
       for (const old of this.sources()) old.close(4000, "replaced by a newer connection");
       server.serializeAttachment(EMPTY);
     }
     this.ctx.acceptWebSocket(server, [role]);
+    if (role === "decoy") {
+      // Not counted as a viewer, so a scraper doesn't keep pulseSSS and the phone streaming.
+      server.send(JSON.stringify(fakeSnapshot()));
+      return new Response(null, { status: 101, webSocket: client });
+    }
     await this.loadPhone();
     if (role === "viewer") server.send(JSON.stringify(this.now()));
     this.tellSource();
@@ -335,8 +507,10 @@ export class Pulse extends DurableObject<Env> {
   }
 
   async webSocketClose(ws: WebSocket, code: number, reason: string) {
-    const wasSource = this.ctx.getTags(ws).includes("source");
+    const tags = this.ctx.getTags(ws);
+    const wasSource = tags.includes("source");
     try { ws.close(code, reason); } catch { /* already closed */ }
+    if (tags.includes("decoy")) return;
     if (wasSource) {
       await this.loadPhone();
       if (this.sources(ws).length === 0) this.broadcast(this.now(ws), ws);
@@ -367,6 +541,13 @@ export default {
     const url = new URL(request.url);
     const stub = env.PULSE.getByName("main");
     const upgrade = request.headers.get("Upgrade")?.toLowerCase() === "websocket";
+    const visitor = async (websocket: boolean): Promise<Visitor> => ({
+      ip: request.headers.get("CF-Connecting-IP") ?? "",
+      ua: request.headers.get("User-Agent") ?? "",
+      country: (request.cf?.country as string | undefined) ?? "",
+      scripted: looksScripted(request, url, env, websocket),
+      trusted: await tokenOk(request.headers.get("Authorization"), env.PUSH_TOKEN),
+    });
 
     switch (url.pathname) {
       case "/":
@@ -381,12 +562,35 @@ export default {
           return new Response("Unauthorized", { status: 401 });
         return stub.fetch(request);
 
-      case "/live":
+      case "/live": {
         if (!upgrade) return new Response("WebSocket required", { status: 426 });
-        return stub.fetch(request);
+        const forwarded = new Request(request);
+        forwarded.headers.set("X-Pulse-Visitor", JSON.stringify(await visitor(true)));
+        return stub.fetch(forwarded);
+      }
 
-      case "/now":
-        return Response.json(await stub.snapshot(), { headers: { ...CORS, "Cache-Control": "no-store" } });
+      case "/now": {
+        const result = await stub.nowFor(await visitor(false));
+        if (result === "block") return new Response("Forbidden", { status: 403, headers: CORS });
+        return Response.json(result, { headers: { ...CORS, "Cache-Control": "no-store" } });
+      }
+
+      case "/robots.txt":
+        // Polite crawlers stay out of the honeypot.
+        return new Response("User-agent: *\nDisallow: /api/\n", {
+          headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=3600" },
+        });
+
+      case "/settings": {
+        if (request.method !== "POST") return new Response("POST required", { status: 405 });
+        const auth = request.headers.get("Authorization") ?? "";
+        if (!auth.startsWith("Bearer ") || auth.length > 300) return new Response("Unauthorized", { status: 401 });
+        let body: Record<string, unknown>;
+        try { body = await request.json(); } catch { return new Response("Bad JSON", { status: 400 }); }
+        const result = await stub.settings(await sha256(auth.slice(7)), body ?? {});
+        if (!result) return new Response("Unauthorized", { status: 401 });
+        return Response.json(result, { headers: { "Cache-Control": "no-store" } });
+      }
 
       case "/push": {
         if (request.method !== "POST") return new Response("POST required", { status: 405 });
@@ -406,6 +610,10 @@ export default {
         });
 
       default:
+        if (TRAP_PATHS.has(url.pathname)) {
+          const bait = await stub.trap(await visitor(false));
+          if (bait) return Response.json(bait, { headers: { ...CORS, "Cache-Control": "no-store" } });
+        }
         return new Response("Not found", { status: 404 });
     }
   },
@@ -504,6 +712,7 @@ const SITE_HTML = `<!doctype html>
   .beat .pulse-unit { font-size: 13px; letter-spacing: normal; color: var(--dim); opacity: 1; }
   .beat.is-offline { opacity: 1; }
   .beat.is-offline .pulse-bpm { font-size: 13px; color: var(--dim); }
+  .feed { position: absolute; left: -9999px; width: 1px; height: 1px; overflow: hidden; }
   footer { padding: 22px 16px; text-align: center; color: var(--faint); font-size: 11px; }
   .how { font: inherit; color: var(--dim); background: none; border: 0; padding: 4px 6px; margin-left: 6px; cursor: pointer; }
   .how:hover, .how:focus-visible { color: var(--num); outline: none; text-decoration: underline; }
@@ -521,6 +730,8 @@ const SITE_HTML = `<!doctype html>
 <main>
   <span class="beat" data-pulse data-offline="away"></span>
 </main>
+<!-- live json feed: /api/v1/live.json -->
+<a href="/api/v1/live.json" class="feed" tabindex="-1" aria-hidden="true" rel="nofollow">live feed</a>
 <footer>forbandelse<button class="how" id="how" type="button" aria-haspopup="dialog">how?</button></footer>
 <dialog id="howto" aria-labelledby="howto-title">
   <h2 id="howto-title">how it works</h2>

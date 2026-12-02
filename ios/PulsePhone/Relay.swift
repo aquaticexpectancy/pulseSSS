@@ -20,6 +20,26 @@ final class Relay: ObservableObject {
     /// Seconds between posts, as the relay last asked.
     var interval: TimeInterval { every }
 
+    /// The relay's scraper settings, for the admin panel. nil until loaded.
+    @Published private(set) var shield: Shield?
+    @Published private(set) var shieldError: String?
+
+    struct Shield {
+        var scrapers: String   // off | fake | block
+        var honeypot: Bool
+        var decoys: Int        // scrapers getting fake data right now
+        var trapped: [Trap]
+    }
+
+    struct Trap: Identifiable {
+        let ip: String
+        let at: Date
+        let hits: Int
+        let ua: String
+        let country: String
+        var id: String { ip }
+    }
+
     struct Sent: Identifiable {
         let id = UUID()
         let at: Date
@@ -84,6 +104,51 @@ final class Relay: ObservableObject {
     /// Posts right away, ignoring how often the relay asked for (admin panel "send now").
     func send(bpm: Int?, track: String?) {
         post(bpm: bpm, track: track)
+    }
+
+    // MARK: - Scrapers and honeypot (relay settings)
+
+    func loadShield() { postSettings([:]) }
+    func setScrapers(_ mode: String) { postSettings(["scrapers": mode]) }
+    func setHoneypot(_ on: Bool) { postSettings(["honeypot": on]) }
+    func clearTrapped() { postSettings(["clearTrapped": true]) }
+
+    private func postSettings(_ change: [String: Any]) {
+        guard let base = relayURL, let key = Keychain.read() else {
+            shieldError = "pair the phone first."
+            return
+        }
+        var request = URLRequest(url: base.appendingPathComponent("settings"))
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: change)
+        session.dataTask(with: request) { [weak self] data, response, error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                guard error == nil else { self.shieldError = "can't reach \(self.host)."; return }
+                if status == 404 { self.shieldError = "your relay doesn't have this yet. redeploy it."; return }
+                if status == 401 { self.shieldError = "pairing no longer valid."; return }
+                guard status == 200, let data,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    self.shieldError = "relay error \(status)."
+                    return
+                }
+                let trapped = (json["trapped"] as? [[String: Any]] ?? []).map { t in
+                    Trap(ip: t["ip"] as? String ?? "?",
+                         at: Date(timeIntervalSince1970: (t["at"] as? Double ?? 0) / 1000),
+                         hits: t["hits"] as? Int ?? 0,
+                         ua: t["ua"] as? String ?? "",
+                         country: t["country"] as? String ?? "")
+                }
+                self.shield = Shield(scrapers: json["scrapers"] as? String ?? "off",
+                                     honeypot: json["honeypot"] as? Bool ?? false,
+                                     decoys: json["decoys"] as? Int ?? 0,
+                                     trapped: trapped)
+                self.shieldError = nil
+            }
+        }.resume()
     }
 
     private func post(bpm: Int?, track: String?) {

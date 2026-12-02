@@ -83,6 +83,23 @@ within Cloudflare's free plan.
 The app is built by `.github/workflows/phone.yml` on GitHub's Mac machines from `ios/` (XcodeGen spec +
 Swift), published as a GitHub release, and listed in `altstore/source.json`.
 
+### Admin panel
+
+Long-press **pulseSSS** at the bottom of the app's main screen.
+
+- **Delay:** holds each reading 0-60 s before sending it, to match a delayed stream.
+- **Override:** *offset* adds to your real heart rate, *fixed* and *range* send a number of your choice
+  instead (with the screen locked they only keep going while the Air is connected), *away* shows offline.
+  The main screen says what's being sent while any of these is on.
+- **Now playing:** a toggle and a text box. iOS doesn't let apps see what SoundCloud is playing, so you
+  type it. It's sent as `track` with each reading; the site doesn't show it yet.
+- **Scrapers** (needs the updated relay): requests to `/now` and `/live` that look scripted (bot user agent,
+  no browser headers, or a page on another site) get a made-up heart rate in *fake* mode, or nothing in
+  *block* mode. **Honeypot** adds a hidden link and `/api/` paths that `robots.txt` forbids; whoever opens
+  them is caught for 7 days and treated as a scraper everywhere. The panel lists caught IPs. If you embed
+  the pulse on another site, add it to the relay's `ALLOWED_ORIGINS` variable (comma-separated origins).
+  pulseSSS on the PC sends its relay token on `/live`, so it's never treated as one.
+
 ## OBS
 
 1. OBS → **Tools → Scripts** → **+** → pick `obs\pulsesss.lua` in this folder.

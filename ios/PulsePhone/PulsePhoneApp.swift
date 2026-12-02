@@ -8,10 +8,13 @@ final class AppModel {
     static let shared = AppModel()
     let heart = HeartRate()
     let relay = Relay()
+    let admin = Admin()
+    let pipeline: Pipeline
 
     private init() {
-        heart.onReading = { [relay] bpm in relay.reading(bpm) }
-        heart.onStopped = { [relay] in relay.stopped() }
+        pipeline = Pipeline(admin: admin, relay: relay)
+        heart.onReading = { [pipeline] bpm in pipeline.reading(bpm) }
+        heart.onStopped = { [pipeline] in pipeline.stopped() }
     }
 }
 
@@ -30,7 +33,9 @@ struct PulsePhoneApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView(heart: AppModel.shared.heart, relay: AppModel.shared.relay, pairMessage: $pairMessage)
+            ContentView(heart: AppModel.shared.heart, relay: AppModel.shared.relay,
+                        admin: AppModel.shared.admin, pipeline: AppModel.shared.pipeline,
+                        pairMessage: $pairMessage)
                 .onOpenURL { url in
                     pairMessage = AppModel.shared.relay.pair(with: url)
                         ? "Paired with \(AppModel.shared.relay.host)."

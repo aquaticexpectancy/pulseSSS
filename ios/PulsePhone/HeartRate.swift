@@ -56,6 +56,12 @@ final class HeartRate: NSObject, ObservableObject {
         onStopped?()
     }
 
+    /// Drops the Air and connects again (admin panel).
+    func reconnect() {
+        release()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.hold() }
+    }
+
     // MARK: - Connecting
 
     private func connectOrScan() {

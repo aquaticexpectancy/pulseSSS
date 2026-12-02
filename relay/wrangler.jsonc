@@ -8,6 +8,7 @@
     { "pattern": "forbandelse.com/*", "zone_name": "forbandelse.com" }
   ],
   "workers_dev": false,  // only on forbandelse.com; the workers.dev address shows the account name
+  "preview_urls": false,  // same for the per-version preview addresses
   "durable_objects": {
     "bindings": [{ "name": "PULSE", "class_name": "Pulse" }]
   },

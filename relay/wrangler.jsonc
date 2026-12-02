@@ -7,7 +7,7 @@
   "routes": [
     { "pattern": "forbandelse.com/*", "zone_name": "forbandelse.com" }
   ],
-  "workers_dev": true,
+  "workers_dev": false,  // only on forbandelse.com; the workers.dev address shows the account name
   "durable_objects": {
     "bindings": [{ "name": "PULSE", "class_name": "Pulse" }]
   },

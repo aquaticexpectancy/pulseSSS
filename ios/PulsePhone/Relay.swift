@@ -15,6 +15,38 @@ final class Relay: ObservableObject {
     @Published private(set) var health: Health = .unpaired
     @Published private(set) var viewers = 0
     @Published private(set) var lastSent: Date?
+    /// The last 20 posts and how they went, for the admin panel.
+    @Published private(set) var log: [Sent] = []
+    /// Seconds between posts, as the relay last asked.
+    var interval: TimeInterval { every }
+
+    /// The relay's scraper settings, for the admin panel. nil until loaded.
+    @Published private(set) var shield: Shield?
+    @Published private(set) var shieldError: String?
+
+    struct Shield {
+        var scrapers: String   // off | fake | block
+        var honeypot: Bool
+        var decoys: Int        // scrapers getting fake data right now
+        var trapped: [Trap]
+    }
+
+    struct Trap: Identifiable {
+        let ip: String
+        let at: Date
+        let hits: Int
+        let ua: String
+        let country: String
+        var id: String { ip }
+    }
+
+    struct Sent: Identifiable {
+        let id = UUID()
+        let at: Date
+        let bpm: Int?
+        let track: String?
+        var result: String
+    }
 
     private var every: TimeInterval = 2
     private var sending = false
@@ -59,27 +91,82 @@ final class Relay: ObservableObject {
     }
 
     /// A new reading. Sent if enough time has passed since the last post.
-    func reading(_ bpm: Int) {
+    func reading(_ bpm: Int, track: String? = nil) {
         if let last = lastSent, Date().timeIntervalSince(last) < every - 0.2 { return }
-        post(bpm: bpm)
+        post(bpm: bpm, track: track)
     }
 
     /// The Air was released or lost: tell the relay so the site switches to "away" immediately.
     func stopped() {
-        post(bpm: nil)
+        post(bpm: nil, track: nil)
     }
 
-    private func post(bpm: Int?) {
+    /// Posts right away, ignoring how often the relay asked for (admin panel "send now").
+    func send(bpm: Int?, track: String?) {
+        post(bpm: bpm, track: track)
+    }
+
+    // MARK: - Scrapers and honeypot (relay settings)
+
+    func loadShield() { postSettings([:]) }
+    func setScrapers(_ mode: String) { postSettings(["scrapers": mode]) }
+    func setHoneypot(_ on: Bool) { postSettings(["honeypot": on]) }
+    func clearTrapped() { postSettings(["clearTrapped": true]) }
+
+    private func postSettings(_ change: [String: Any]) {
+        guard let base = relayURL, let key = Keychain.read() else {
+            shieldError = "pair the phone first."
+            return
+        }
+        var request = URLRequest(url: base.appendingPathComponent("settings"))
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: change)
+        session.dataTask(with: request) { [weak self] data, response, error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                guard error == nil else { self.shieldError = "can't reach \(self.host)."; return }
+                if status == 404 { self.shieldError = "your relay doesn't have this yet. redeploy it."; return }
+                if status == 401 { self.shieldError = "pairing no longer valid."; return }
+                guard status == 200, let data,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    self.shieldError = "relay error \(status)."
+                    return
+                }
+                let trapped = (json["trapped"] as? [[String: Any]] ?? []).map { t in
+                    Trap(ip: t["ip"] as? String ?? "?",
+                         at: Date(timeIntervalSince1970: (t["at"] as? Double ?? 0) / 1000),
+                         hits: t["hits"] as? Int ?? 0,
+                         ua: t["ua"] as? String ?? "",
+                         country: t["country"] as? String ?? "")
+                }
+                self.shield = Shield(scrapers: json["scrapers"] as? String ?? "off",
+                                     honeypot: json["honeypot"] as? Bool ?? false,
+                                     decoys: json["decoys"] as? Int ?? 0,
+                                     trapped: trapped)
+                self.shieldError = nil
+            }
+        }.resume()
+    }
+
+    private func post(bpm: Int?, track: String?) {
         guard let base = relayURL, let key = Keychain.read(), !sending || bpm == nil else { return }
         var request = URLRequest(url: base.appendingPathComponent("push"))
         request.httpMethod = "POST"
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let body: [String: Any] = ["bpm": bpm.map { $0 as Any } ?? NSNull()]
+        // "track" is ignored by relays that don't know it yet.
+        let body: [String: Any] = ["bpm": bpm.map { $0 as Any } ?? NSNull(),
+                                   "track": track.map { $0 as Any } ?? NSNull()]
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
         sending = true
         lastSent = Date()
+        let entry = Sent(at: Date(), bpm: bpm, track: track, result: "sending")
+        log.append(entry)
+        if log.count > 20 { log.removeFirst(log.count - 20) }
         // Finish the request even if iOS is about to suspend the app.
         var task: UIBackgroundTaskIdentifier = .invalid
         task = UIApplication.shared.beginBackgroundTask(withName: "pulse-push") {
@@ -94,6 +181,9 @@ final class Relay: ObservableObject {
                 guard let self else { return }
                 self.sending = false
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                if let i = self.log.firstIndex(where: { $0.id == entry.id }) {
+                    self.log[i].result = error != nil ? "no connection" : status == 200 ? "ok" : "error \(status)"
+                }
                 if status == 401 { self.health = .rejected; return }
                 guard error == nil, status == 200, let data,
                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {

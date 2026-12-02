@@ -1,7 +1,8 @@
 import SwiftUI
+import UIKit
 
 /// Same look as forbandelse.com: plain monospace, light grey on near-black.
-private enum Look {
+enum Look {
     static let bg = Color(red: 0x11 / 255, green: 0x11 / 255, blue: 0x11 / 255)
     static let text = Color(white: 0xAA / 255)
     static let dim = Color(white: 0x77 / 255)
@@ -12,7 +13,10 @@ private enum Look {
 struct ContentView: View {
     @ObservedObject var heart: HeartRate
     @ObservedObject var relay: Relay
+    @ObservedObject var admin: Admin
+    @ObservedObject var pipeline: Pipeline
     @Binding var pairMessage: String?
+    @State private var showAdmin = false
 
     var body: some View {
         ZStack {
@@ -22,14 +26,32 @@ struct ContentView: View {
                 bigNumber
                 Text(heartLine).font(Look.mono(13)).foregroundColor(Look.dim).padding(.top, 18)
                 Text(relayLine).font(Look.mono(13)).foregroundColor(Look.dim).padding(.top, 4)
+                if let summary = admin.summary {
+                    // A reminder that viewers aren't seeing the plain live number.
+                    Text("sending \(pipeline.sent.map { "\($0)" } ?? "away") · \(summary)")
+                        .font(Look.mono(13)).foregroundColor(Look.text).padding(.top, 4)
+                }
+                if let track = admin.currentTrack {
+                    Text("♪ \(track)").font(Look.mono(13)).foregroundColor(Look.dim).lineLimit(1).padding(.top, 4)
+                }
                 Spacer()
                 controls
                 Text("pulseSSS").font(Look.mono(11)).foregroundColor(Look.faint).padding(.top, 22)
+                    .padding(.horizontal, 20).padding(.vertical, 6)
+                    .contentShape(Rectangle())
+                    .onLongPressGesture(minimumDuration: 0.6) {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        showAdmin = true
+                    }
+                    .accessibilityLabel("pulseSSS. long press for admin")
             }
             .padding(.horizontal, 24)
-            .padding(.bottom, 16)
+            .padding(.bottom, 10)
         }
         .preferredColorScheme(.dark)
+        .sheet(isPresented: $showAdmin) {
+            AdminView(admin: admin, pipeline: pipeline, relay: relay, heart: heart)
+        }
     }
 
     private var bigNumber: some View {

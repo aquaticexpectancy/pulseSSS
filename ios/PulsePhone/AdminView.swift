@@ -8,6 +8,7 @@ struct AdminView: View {
     @ObservedObject var heart: HeartRate
     @Environment(\.dismiss) private var dismiss
     @State private var linkMessage: String?
+    @State private var prankDraft: String?
 
     var body: some View {
         NavigationStack {
@@ -103,9 +104,23 @@ struct AdminView: View {
                 Picker("scrapers", selection: Binding(get: { shield.scrapers }, set: { relay.setScrapers($0) })) {
                     Text("off").tag("off")
                     Text("fake").tag("fake")
+                    Text("prank").tag("prank")
                     Text("block").tag("block")
                 }
                 .pickerStyle(.segmented)
+                if shield.scrapers == "prank" {
+                    HStack {
+                        TextField("your message (blank = built-in ones)", text: Binding(
+                            get: { prankDraft ?? shield.prank }, set: { prankDraft = $0 }))
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .submitLabel(.done)
+                            .onSubmit { savePrank() }
+                        if let draft = prankDraft, draft != shield.prank {
+                            Button("save") { savePrank() }
+                        }
+                    }
+                }
                 Toggle("honeypot", isOn: Binding(get: { shield.honeypot }, set: { relay.setHoneypot($0) }))
                 row("fooled right now", "\(shield.decoys)")
                 if shield.honeypot {
@@ -137,8 +152,13 @@ struct AdminView: View {
                 Text(error).foregroundColor(Look.text)
             }
         } header: { header("scrapers") } footer: {
-            footer("fake: scripts and bots reading your feed get a made-up heart rate that looks real. block: they get nothing. honeypot: a hidden link only bots follow. anyone who opens it is caught for 7 days and gets fake data everywhere (nothing, if block is on).")
+            footer("fake: scripts and bots reading your feed get a made-up heart rate that looks real. prank: they get rotating messages and silly numbers instead of a bpm, 9999 viewers and a rickroll as now playing. block: they get nothing. honeypot: a hidden link only bots follow. anyone who opens it is caught for 7 days and gets fake data everywhere (nothing, if block is on).")
         }
+    }
+
+    private func savePrank() {
+        if let draft = prankDraft { relay.setPrank(draft) }
+        prankDraft = nil
     }
 
     private var tools: some View {

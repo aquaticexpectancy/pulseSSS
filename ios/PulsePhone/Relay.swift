@@ -25,8 +25,9 @@ final class Relay: ObservableObject {
     @Published private(set) var shieldError: String?
 
     struct Shield {
-        var scrapers: String   // off | fake | block
+        var scrapers: String   // off | fake | prank | block
         var honeypot: Bool
+        var prank: String      // your prank line; empty = built-in ones
         var decoys: Int        // scrapers getting fake data right now
         var trapped: [Trap]
     }
@@ -123,6 +124,7 @@ final class Relay: ObservableObject {
     func loadShield() { postSettings([:]) }
     func setScrapers(_ mode: String) { postSettings(["scrapers": mode]) }
     func setHoneypot(_ on: Bool) { postSettings(["honeypot": on]) }
+    func setPrank(_ text: String) { postSettings(["prank": text]) }
     func clearTrapped() { postSettings(["clearTrapped": true]) }
 
     private func postSettings(_ change: [String: Any]) {
@@ -156,6 +158,7 @@ final class Relay: ObservableObject {
                 }
                 self.shield = Shield(scrapers: json["scrapers"] as? String ?? "off",
                                      honeypot: json["honeypot"] as? Bool ?? false,
+                                     prank: json["prank"] as? String ?? "",
                                      decoys: json["decoys"] as? Int ?? 0,
                                      trapped: trapped)
                 self.shieldError = nil

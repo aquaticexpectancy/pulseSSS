@@ -16,7 +16,9 @@
 // Scrapers (set from the phone's admin panel, off by default):
 //   Requests to /now and /live that look scripted (bot user agent, no browser headers, or a page on
 //   another site) count as scrapers. "fake" serves them a made-up heart rate that looks real; "block"
-//   refuses them. pulseSSS on the PC sends PUSH_TOKEN on /live and is never treated as one.
+//   refuses them. "prank" serves rotating text (yours or built-in) and silly numbers instead of a bpm,
+//   9999 viewers and a rickroll as now playing. pulseSSS on the PC sends PUSH_TOKEN on /live and is
+//   never treated as one.
 //   Honeypot: a hidden link on the site and paths robots.txt forbids. Only bots open them; their IP is
 //   caught for 7 days and gets fake data (or nothing, in block mode) everywhere.
 //   ALLOWED_ORIGINS (comma-separated, e.g. "https://myblog.com") lists other sites allowed to embed.
@@ -75,8 +77,11 @@ const TRACK_PHONE_MS = 45_000;     // the phone's typed track rides along with e
 export type PushResult = { ok: boolean; viewers: number; every: number };
 
 // ---------- scrapers ----------
-type ScraperMode = "off" | "fake" | "block";
-type Shield = { scrapers: ScraperMode; honeypot: boolean };
+type ScraperMode = "off" | "fake" | "prank" | "block";
+/** `prank`: your own line for prank mode (plain text); empty = the built-in ones. */
+type Shield = { scrapers: ScraperMode; honeypot: boolean; prank: string };
+/** What a scraper gets: like a pulse message, but in prank mode `bpm` can be text. */
+type Bait = Omit<Snapshot, "bpm"> & { bpm: number | string | null };
 type Trap = { at: number; until: number; hits: number; ua: string; country: string };
 /** Who's asking, worked out by the Worker and passed to the Durable Object. */
 type Visitor = { ip: string; ua: string; country: string; scripted: boolean; trusted: boolean };
@@ -85,7 +90,14 @@ export type ShieldResult = Shield & {
   trapped: { ip: string; at: number; hits: number; ua: string; country: string }[];
 };
 
-const SHIELD_DEFAULT: Shield = { scrapers: "off", honeypot: false };
+const SHIELD_DEFAULT: Shield = { scrapers: "off", honeypot: false, prank: "" };
+const PRANK_LINES = [
+  "stop scraping me", "get your own heart", "404: heart not found", "nice try", "skill issue",
+  "ask next time", "i can see you", "pulselog? more like pulse-flop", "touch grass", "error: too nosy",
+];
+const PRANK_NUMBERS = [0, 420, 1337, 69, 9001, -1, 3, 300];
+const RICKROLL = { title: "Never Gonna Give You Up", artist: "Rick Astley",
+  url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", ttl: 600_000, playing: true, duration: 213_000 };
 const TRAP_MS = 7 * 24 * 3600_000;   // a caught IP stays caught this long
 const TRAP_SAVE_MS = 60_000;         // persist repeat hits at most this often (storage writes cost)
 const TRAP_MAX = 500;
@@ -101,6 +113,23 @@ function fakeBpm(now = Date.now()): number {
 
 function fakeSnapshot(): Snapshot {
   return { type: "pulse", bpm: fakeBpm(), online: true, age: 300 + (Date.now() % 1400), via: "pc" };
+}
+
+/** Prank mode: every 8 s a new line (yours, or a built-in one), with a silly number every third turn. */
+function prankSnapshot(line: string): Bait {
+  const turn = Math.floor(Date.now() / 8000);
+  const custom = line.trim();
+  let bpm: number | string;
+  if (turn % 3 === 2) bpm = PRANK_NUMBERS[turn % PRANK_NUMBERS.length];
+  else if (custom && turn % 2 === 0) bpm = custom;
+  else bpm = PRANK_LINES[turn % PRANK_LINES.length];
+  const position = (Date.now() % RICKROLL.duration);
+  return { type: "pulse", bpm, online: true, age: 0, via: "pc", viewers: 9999, track: { ...RICKROLL, position } };
+}
+
+/** Prank text goes into other people's pages: keep it short plain text with nothing HTML-ish in it. */
+function cleanPrank(v: unknown): string {
+  return typeof v === "string" ? v.replace(/[<>&"'`\\]/g, "").replace(/\s+/g, " ").trim().slice(0, 60) : "";
 }
 
 function originAllowed(origin: string, url: URL, env: Env): boolean {
@@ -235,10 +264,10 @@ export class Pulse extends DurableObject<Env> {
     for (const ws of this.viewers(except)) {
       try { ws.send(text); } catch { /* closing */ }
     }
-    // Scrapers in fake mode get a made-up number whenever real viewers get an update.
+    // Scrapers in fake/prank mode get made-up data whenever real viewers get an update.
     const decoys = this.ctx.getWebSockets("decoy").filter(ws => ws !== except);
     if (decoys.length) {
-      const fake = JSON.stringify(fakeSnapshot());
+      const fake = JSON.stringify(this.bait("fake"));
       for (const ws of decoys) {
         try { ws.send(fake); } catch { /* closing */ }
       }
@@ -480,12 +509,18 @@ export class Pulse extends DurableObject<Env> {
   }
 
   /** What a visitor to /now or /live gets: the real feed, a fake one, or nothing. */
-  private async actionFor(v: Visitor): Promise<"real" | "fake" | "block"> {
+  /** Fake data for a scraper; prank mode overrides plain fake (trapped IPs included). */
+  private bait(action: "fake" | "prank"): Bait {
+    const shield = this.shield ?? SHIELD_DEFAULT;
+    return action === "prank" || shield.scrapers === "prank" ? prankSnapshot(shield.prank) : fakeSnapshot();
+  }
+
+  private async actionFor(v: Visitor): Promise<"real" | "fake" | "prank" | "block"> {
     if (v.trusted) return "real";
     const shield = await this.loadShield();
     if (shield.honeypot && v.ip) {
       const t = (await this.loadTrapped())[v.ip];
-      if (t && t.until > Date.now()) return shield.scrapers === "block" ? "block" : "fake";
+      if (t && t.until > Date.now()) return shield.scrapers === "block" || shield.scrapers === "prank" ? shield.scrapers : "fake";
     }
     if (v.scripted && shield.scrapers !== "off") {
       console.log(`scraper (${shield.scrapers}): ${v.ip} ${v.country} ${v.ua.slice(0, 80)}`);
@@ -494,15 +529,15 @@ export class Pulse extends DurableObject<Env> {
     return "real";
   }
 
-  async nowFor(v: Visitor): Promise<Snapshot | "block"> {
+  async nowFor(v: Visitor): Promise<Snapshot | Bait | "block"> {
     const action = await this.actionFor(v);
     if (action === "block") return "block";
-    if (action === "fake") return fakeSnapshot();
+    if (action !== "real") return this.bait(action);
     return this.snapshot();
   }
 
   /** Someone opened a honeypot path. Returns null when the honeypot is off (the path is a plain 404). */
-  async trap(v: Visitor): Promise<Snapshot | null> {
+  async trap(v: Visitor): Promise<Bait | null> {
     const shield = await this.loadShield();
     if (!shield.honeypot || v.trusted || !v.ip) return null;
     const trapped = await this.loadTrapped();
@@ -522,22 +557,26 @@ export class Pulse extends DurableObject<Env> {
       this.trapSaved = now;
       await this.ctx.storage.put("trapped", trapped);
     }
-    return fakeSnapshot();
+    return this.bait("fake");
   }
 
   /** The phone's admin panel: read and change the scraper settings. */
-  async settings(keyHash: string, change: { scrapers?: unknown; honeypot?: unknown; clearTrapped?: unknown })
+  async settings(keyHash: string, change: { scrapers?: unknown; honeypot?: unknown; prank?: unknown; clearTrapped?: unknown })
     : Promise<ShieldResult | null> {
     if (!(await this.phoneKeyOk(keyHash))) return null;
     const shield = await this.loadShield();
     const trapped = await this.loadTrapped();
     let dirty = false;
-    if (change.scrapers === "off" || change.scrapers === "fake" || change.scrapers === "block") {
+    if (change.scrapers === "off" || change.scrapers === "fake" || change.scrapers === "prank" || change.scrapers === "block") {
       shield.scrapers = change.scrapers;
       dirty = true;
     }
     if (typeof change.honeypot === "boolean") {
       shield.honeypot = change.honeypot;
+      dirty = true;
+    }
+    if (typeof change.prank === "string") {
+      shield.prank = cleanPrank(change.prank);
       dirty = true;
     }
     if (dirty) await this.ctx.storage.put("shield", shield);
@@ -578,7 +617,7 @@ export class Pulse extends DurableObject<Env> {
       try { v = JSON.parse(request.headers.get("X-Pulse-Visitor") ?? ""); } catch { return new Response("Bad request", { status: 400 }); }
       const action = await this.actionFor(v);
       if (action === "block") return new Response("Forbidden", { status: 403 });
-      if (action === "fake") role = "decoy";
+      if (action === "fake" || action === "prank") role = "decoy";
       trusted = v.trusted;
     }
     const [client, server] = Object.values(new WebSocketPair());
@@ -590,7 +629,7 @@ export class Pulse extends DurableObject<Env> {
     this.ctx.acceptWebSocket(server, role === "viewer" && trusted ? [role, "pc"] : [role]);
     if (role === "decoy") {
       // Not counted as a viewer, so a scraper doesn't keep pulseSSS and the phone streaming.
-      server.send(JSON.stringify(fakeSnapshot()));
+      server.send(JSON.stringify(this.bait("fake")));
       return new Response(null, { status: 101, webSocket: client });
     }
     await this.loadPhone();

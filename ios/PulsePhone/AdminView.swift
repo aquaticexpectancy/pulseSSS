@@ -7,6 +7,7 @@ struct AdminView: View {
     @ObservedObject var relay: Relay
     @ObservedObject var heart: HeartRate
     @Environment(\.dismiss) private var dismiss
+    @State private var linkMessage: String?
 
     var body: some View {
         NavigationStack {
@@ -92,7 +93,7 @@ struct AdminView: View {
                     .submitLabel(.done)
             }
         } header: { header("now playing") } footer: {
-            footer("soundcloud doesn't let other apps see what it's playing, so type it here. it's sent with every reading.")
+            footer("soundcloud doesn't let other apps see what it's playing, so type it here. it's sent with every reading. playing in scandium (link it under tools) shows the live track instead.")
         }
     }
 
@@ -146,6 +147,15 @@ struct AdminView: View {
                 .disabled(!relay.paired)
             Button("reconnect the air") { heart.reconnect() }
                 .disabled(heart.state == .released)
+            Button("link scandium") {
+                relay.linkScandium { opened in
+                    linkMessage = opened ? nil : "scandium isn't installed (or is the original, not the pulseSSS fork)."
+                }
+            }
+            .disabled(!relay.paired)
+            if let linkMessage {
+                Text(linkMessage).foregroundColor(Look.dim)
+            }
         } header: { header("tools") }
     }
 

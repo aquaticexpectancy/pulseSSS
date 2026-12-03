@@ -91,8 +91,11 @@ Long-press **pulseSSS** at the bottom of the app's main screen.
 - **Override:** *offset* adds to your real heart rate, *fixed* and *range* send a number of your choice
   instead (with the screen locked they only keep going while the Air is connected), *away* shows offline.
   The main screen says what's being sent while any of these is on.
-- **Now playing:** a toggle and a text box. iOS doesn't let apps see what SoundCloud is playing, so you
-  type it. It's sent as `track` with each reading; the site doesn't show it yet.
+- **Now playing:** a toggle and a text box for typing what you're playing (iOS doesn't let apps see what
+  the SoundCloud app is playing). For the live track, play music in the pulseSSS fork of
+  [Scandium](https://github.com/aquaticexpectancy/Scandium) (a SoundCloud client) and tap **link scandium**
+  under tools; it posts every track change and pause to the relay's `/track`. Scandium's track wins over
+  the typed one. forbandelse.com shows it under the heart rate, along with how many people are watching.
 - **Scrapers** (needs the updated relay): requests to `/now` and `/live` that look scripted (bot user agent,
   no browser headers, or a page on another site) get a made-up heart rate in *fake* mode, or nothing in
   *block* mode. **Honeypot** adds a hidden link and `/api/` paths that `robots.txt` forbids; whoever opens

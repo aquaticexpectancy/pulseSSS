@@ -8,6 +8,10 @@
 //   https://forbandelse.com/widget    bare pulse page for iframes
 //   POST https://forbandelse.com/push the pulseSSS Phone app (Authorization: Bearer <phone key>)
 //   POST https://forbandelse.com/settings  the phone app's admin panel: scraper mode and honeypot
+//   POST https://forbandelse.com/track     now playing, from the Scandium SoundCloud client (phone key)
+//
+// Every pulse message also carries `viewers` (people on the site right now; pulseSSS itself and
+// scrapers don't count) and `track` (what's playing, or null).
 //
 // Scrapers (set from the phone's admin panel, off by default):
 //   Requests to /now and /live that look scripted (bot user agent, no browser headers, or a page on
@@ -40,7 +44,13 @@ interface Env {
 
 type Reading = { bpm: number | null; t: number; online: boolean };
 type Via = "pc" | "phone" | "pulsoid" | null;
-type Snapshot = { type: "pulse"; bpm: number | null; online: boolean; age: number | null; via: Via };
+type Snapshot = {
+  type: "pulse"; bpm: number | null; online: boolean; age: number | null; via: Via;
+  viewers?: number; track?: PublicTrack | null;
+};
+/** Now playing. `until` is when it lapses unless refreshed (Scandium re-sends every 60 s). */
+type NowPlaying = { title: string; artist: string; url?: string; artwork?: string; until: number; via: "scandium" | "phone" };
+type PublicTrack = { title: string; artist: string; url?: string; artwork?: string; ttl: number };
 
 const EMPTY: Reading = { bpm: null, t: 0, online: false };
 const OFFLINE: Snapshot = { type: "pulse", bpm: null, online: false, age: null, via: null };
@@ -51,6 +61,8 @@ const PHONE_STALE_MS = 40_000;    // the phone checks in every 15 s even when no
 const PHONE_SAVE_MS = 20_000;     // persist the phone's reading at most this often (storage writes cost)
 const PHONE_EVERY_WATCHED = 2;    // seconds between phone posts while someone is watching
 const PHONE_EVERY_IDLE = 15;
+const TRACK_SCANDIUM_MS = 150_000; // Scandium heartbeats every 60 s while playing
+const TRACK_PHONE_MS = 45_000;     // the phone's typed track rides along with each push (every 2-15 s)
 
 export type PushResult = { ok: boolean; viewers: number; every: number };
 
@@ -120,6 +132,8 @@ export class Pulse extends DurableObject<Env> {
   private shield: Shield | null = null;
   private trapped: Record<string, Trap> | null = null;
   private trapSaved = 0;
+  // Now playing. undefined = not loaded from storage yet.
+  private track: NowPlaying | null | undefined = undefined;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -133,6 +147,23 @@ export class Pulse extends DurableObject<Env> {
 
   private viewers(except?: WebSocket) {
     return this.ctx.getWebSockets("viewer").filter(ws => ws !== except);
+  }
+
+  /** People watching: viewer sockets minus pulseSSS on the PC (tagged "pc"). */
+  private publicViewers(except?: WebSocket): number {
+    return this.viewers(except).filter(ws => !this.ctx.getTags(ws).includes("pc")).length;
+  }
+
+  private publicTrack(): PublicTrack | null {
+    const t = this.track;
+    const ttl = t ? t.until - Date.now() : 0;
+    if (!t || ttl <= 0) return null;
+    return { title: t.title, artist: t.artist, url: t.url, artwork: t.artwork, ttl };
+  }
+
+  /** Adds the watching count and now playing to a pulse message. */
+  private dress(msg: Snapshot, except?: WebSocket): Snapshot {
+    return { ...msg, viewers: this.publicViewers(except), track: this.publicTrack() };
   }
 
   // The latest PC reading lives on the source socket's attachment, which survives hibernation.
@@ -153,6 +184,7 @@ export class Pulse extends DurableObject<Env> {
 
   private async loadPhone() {
     if (this.phone === null) this.phone = (await this.ctx.storage.get<Reading>("phone")) ?? EMPTY;
+    if (this.track === undefined) this.track = (await this.ctx.storage.get<NowPlaying>("track")) ?? null;
   }
 
   private pulsoidLive(): boolean {
@@ -165,6 +197,10 @@ export class Pulse extends DurableObject<Env> {
   }
 
   now(except?: WebSocket): Snapshot {
+    return this.dress(this.bare(except), except);
+  }
+
+  private bare(except?: WebSocket): Snapshot {
     if (this.pcLive(except)) {
       const r = this.reading(except);
       return { type: "pulse", bpm: r.bpm, online: true, age: Date.now() - r.t, via: "pc" };
@@ -180,7 +216,7 @@ export class Pulse extends DurableObject<Env> {
   }
 
   private broadcast(msg: Snapshot, except?: WebSocket) {
-    const text = JSON.stringify(msg);
+    const text = JSON.stringify(this.dress(msg, except));
     for (const ws of this.viewers(except)) {
       try { ws.send(text); } catch { /* closing */ }
     }
@@ -326,10 +362,11 @@ export class Pulse extends DurableObject<Env> {
     return !!want && a.byteLength === b.byteLength && crypto.subtle.timingSafeEqual(a, b);
   }
 
-  async push(keyHash: string, bpm: number | null): Promise<PushResult | null> {
+  async push(keyHash: string, bpm: number | null, typed?: unknown): Promise<PushResult | null> {
     if (!(await this.phoneKeyOk(keyHash))) return null;
 
     await this.loadPhone();
+    await this.phoneTrack(typed, bpm);
     const wasLive = this.phoneLive();
     const now = Date.now();
     if (bpm != null && bpm > 20 && bpm < 260) {
@@ -348,6 +385,59 @@ export class Pulse extends DurableObject<Env> {
     }
     const viewers = this.viewers().length;
     return { ok: true, viewers, every: viewers > 0 ? PHONE_EVERY_WATCHED : PHONE_EVERY_IDLE };
+  }
+
+  // ---------- now playing ----------
+  private async saveTrack(t: NowPlaying | null) {
+    this.track = t;
+    await this.ctx.storage.put("track", t);
+  }
+
+  /** The phone's typed track (admin panel), sent with each push. Scandium's live one wins while fresh. */
+  private async phoneTrack(typed: unknown, bpm: number | null) {
+    const cur = this.track;
+    const scandiumLive = cur?.via === "scandium" && cur.until > Date.now();
+    if (typeof typed === "string" && typed.trim() && bpm != null) {
+      if (scandiumLive) return;
+      const title = typed.trim().slice(0, 120);
+      const changed = cur?.via !== "phone" || cur.title !== title;
+      this.track = { title, artist: "", until: Date.now() + TRACK_PHONE_MS, via: "phone" };
+      if (changed) await this.saveTrack(this.track);  // the broadcast that follows the reading carries it
+    } else if (cur?.via === "phone") {
+      await this.saveTrack(null);
+    }
+  }
+
+  /** Scandium: what's playing (or `playing: false`). */
+  async setTrack(keyHash: string, body: Record<string, unknown>): Promise<boolean> {
+    if (!(await this.phoneKeyOk(keyHash))) return false;
+    await this.loadPhone();
+    const str = (v: unknown, max: number) => (typeof v === "string" ? v.trim().slice(0, max) : "");
+    const https = (v: unknown, host: RegExp) => {
+      const text = str(v, 400);
+      try {
+        const u = new URL(text);
+        return u.protocol === "https:" && host.test(u.hostname) ? u.toString() : undefined;
+      } catch { return undefined; }
+    };
+    const title = str(body.title, 160);
+    if (body.playing === true && title) {
+      const next: NowPlaying = {
+        title,
+        artist: str(body.artist, 80),
+        url: https(body.url, /(^|\.)soundcloud\.com$/),
+        artwork: https(body.artwork, /(^|\.)sndcdn\.com$/),
+        until: Date.now() + TRACK_SCANDIUM_MS,
+        via: "scandium",
+      };
+      const changed = this.track?.title !== next.title || this.track?.artist !== next.artist || !this.publicTrack();
+      await this.saveTrack(next);
+      if (changed) this.broadcast(this.bare());
+    } else if (this.track?.via === "scandium") {
+      await this.saveTrack(null);
+      this.broadcast(this.bare());
+    }
+    return true;
   }
 
   // ---------- scrapers and honeypot ----------
@@ -457,6 +547,7 @@ export class Pulse extends DurableObject<Env> {
   // ---------- WebSocket lifecycle ----------
   async fetch(request: Request): Promise<Response> {
     let role: "source" | "viewer" | "decoy" = new URL(request.url).pathname === "/source" ? "source" : "viewer";
+    let trusted = false;
     if (role === "viewer") {
       // The Worker always sets this header (overwriting anything the client sent).
       let v: Visitor;
@@ -464,20 +555,22 @@ export class Pulse extends DurableObject<Env> {
       const action = await this.actionFor(v);
       if (action === "block") return new Response("Forbidden", { status: 403 });
       if (action === "fake") role = "decoy";
+      trusted = v.trusted;
     }
     const [client, server] = Object.values(new WebSocketPair());
     if (role === "source") {
       for (const old of this.sources()) old.close(4000, "replaced by a newer connection");
       server.serializeAttachment(EMPTY);
     }
-    this.ctx.acceptWebSocket(server, [role]);
+    // pulseSSS on the PC reads the feed too; tag it so it isn't counted as someone watching.
+    this.ctx.acceptWebSocket(server, role === "viewer" && trusted ? [role, "pc"] : [role]);
     if (role === "decoy") {
       // Not counted as a viewer, so a scraper doesn't keep pulseSSS and the phone streaming.
       server.send(JSON.stringify(fakeSnapshot()));
       return new Response(null, { status: 101, webSocket: client });
     }
     await this.loadPhone();
-    if (role === "viewer") server.send(JSON.stringify(this.now()));
+    if (role === "viewer") this.broadcast(this.bare());  // the newcomer's first message, and a new count for everyone
     this.tellSource();
     if (role === "viewer") await this.checkFallback(undefined, true);
     return new Response(null, { status: 101, webSocket: client });
@@ -489,6 +582,7 @@ export class Pulse extends DurableObject<Env> {
     try { m = JSON.parse(message); } catch { return; }
 
     if (m.type === "hr" && typeof m.bpm === "number" && m.bpm > 20 && m.bpm < 260) {
+      await this.loadPhone();  // also loads now playing, which the broadcast carries
       const bpm = Math.round(m.bpm);
       ws.serializeAttachment({ bpm, t: Date.now(), online: true } satisfies Reading);
       this.stopPulsoid();  // the PC is live again, it wins
@@ -516,6 +610,8 @@ export class Pulse extends DurableObject<Env> {
       if (this.sources(ws).length === 0) this.broadcast(this.now(ws), ws);
     } else {
       this.tellSource(ws);
+      await this.loadPhone();
+      this.broadcast(this.bare(ws), ws);  // one fewer watching
     }
     await this.checkFallback(ws);
   }
@@ -581,6 +677,16 @@ export default {
           headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=3600" },
         });
 
+      case "/track": {
+        if (request.method !== "POST") return new Response("POST required", { status: 405 });
+        const auth = request.headers.get("Authorization") ?? "";
+        if (!auth.startsWith("Bearer ") || auth.length > 300) return new Response("Unauthorized", { status: 401 });
+        let body: Record<string, unknown>;
+        try { body = await request.json(); } catch { return new Response("Bad JSON", { status: 400 }); }
+        if (!(await stub.setTrack(await sha256(auth.slice(7)), body ?? {}))) return new Response("Unauthorized", { status: 401 });
+        return Response.json({ ok: true }, { headers: { "Cache-Control": "no-store" } });
+      }
+
       case "/settings": {
         if (request.method !== "POST") return new Response("POST required", { status: 405 });
         const auth = request.headers.get("Authorization") ?? "";
@@ -596,10 +702,10 @@ export default {
         if (request.method !== "POST") return new Response("POST required", { status: 405 });
         const auth = request.headers.get("Authorization") ?? "";
         if (!auth.startsWith("Bearer ") || auth.length > 300) return new Response("Unauthorized", { status: 401 });
-        let body: { bpm?: unknown };
+        let body: { bpm?: unknown; track?: unknown };
         try { body = await request.json(); } catch { return new Response("Bad JSON", { status: 400 }); }
         const bpm = typeof body.bpm === "number" ? body.bpm : null;
-        const result = await stub.push(await sha256(auth.slice(7)), bpm);
+        const result = await stub.push(await sha256(auth.slice(7)), bpm, body.track);
         if (!result) return new Response("Unauthorized", { status: 401 });
         return Response.json(result, { headers: { "Cache-Control": "no-store" } });
       }
@@ -624,7 +730,9 @@ export default {
 // Renders: <span class="pulse is-live"><span class="pulse-heart">♥</span><span class="pulse-bpm">76</span>
 //          <span class="pulse-unit">bpm</span></span>. Default styles use :where() so your CSS wins.
 // Options on the element: data-offline="away" (offline text), data-unit="bpm".
-// Each element also fires a "pulse" event: el.addEventListener("pulse", e => e.detail.bpm / .online / .via).
+// Also fills <span data-pulse-viewers></span> ("3 watching") and <a data-pulse-track></a> (now playing,
+// gets class is-playing while there is one).
+// Each data-pulse element fires a "pulse" event: e.detail.bpm / .online / .via / .viewers / .track.
 const EMBED_JS = `(() => {
   const me = document.currentScript;
   const origin = me ? new URL(me.src).origin : "https://forbandelse.com";
@@ -638,6 +746,7 @@ const EMBED_JS = `(() => {
 :where(.pulse-unit) { opacity: .65; font-size: .75em; }
 :where(.pulse.is-offline) { opacity: .5; }
 :where(.pulse.is-offline .pulse-heart) { filter: grayscale(1); }
+:where([data-pulse-track]:not(.is-playing)), :where([data-pulse-viewers]:empty) { display: none; }
 @keyframes pulse-beat { 0% { transform: scale(1) } 12% { transform: scale(1.25) } 24% { transform: scale(1) }
   36% { transform: scale(1.1) } 55% { transform: scale(1) } }
 @media (prefers-reduced-motion: reduce) { .pulse-heart { animation: none !important; } }\`;
@@ -645,15 +754,17 @@ const EMBED_JS = `(() => {
   }
 
   const els = [...document.querySelectorAll("[data-pulse]")].filter(el => !el.dataset.pulseReady);
-  if (!els.length) return;
+  const viewerEls = [...document.querySelectorAll("[data-pulse-viewers]")];
+  const trackEls = [...document.querySelectorAll("[data-pulse-track]")];
+  if (!els.length && !viewerEls.length && !trackEls.length) return;
   for (const el of els) {
     el.dataset.pulseReady = "1";
     el.classList.add("pulse", "is-offline");
     el.innerHTML = '<span class="pulse-heart" aria-hidden="true">\\u2665</span><span class="pulse-bpm"></span><span class="pulse-unit"></span>';
-    show(el, null, false, null);
+    show(el, null, false, null, null, null);
   }
 
-  function show(el, bpm, online, via) {
+  function show(el, bpm, online, via, viewers, track) {
     const live = online && bpm != null;
     el.classList.toggle("is-live", live);
     el.classList.toggle("is-offline", !live);
@@ -661,9 +772,46 @@ const EMBED_JS = `(() => {
     el.querySelector(".pulse-unit").textContent = live ? (el.dataset.unit ?? "bpm") : "";
     if (live) el.style.setProperty("--pulse-period", (60 / Math.max(bpm, 30)).toFixed(3) + "s");
     el.setAttribute("title", live ? bpm + " bpm, live" : "heart rate offline");
-    el.dispatchEvent(new CustomEvent("pulse", { detail: { bpm: live ? bpm : null, online: live, via: live ? via : null } }));
+    el.dispatchEvent(new CustomEvent("pulse", { detail: { bpm: live ? bpm : null, online: live, via: live ? via : null, viewers, track } }));
   }
-  const render = (bpm, online, via) => els.forEach(el => show(el, bpm, online, via));
+
+  function showViewers(n) {
+    for (const el of viewerEls) el.textContent = typeof n === "number" && n > 0 ? n + " watching" : "";
+  }
+
+  let trackTimer = 0, trackKey = "";
+  function showTrack(t) {
+    clearTimeout(trackTimer);
+    const key = t ? t.title + "\\n" + t.artist + "\\n" + (t.artwork || "") : "";
+    if (t && t.ttl > 0) trackTimer = setTimeout(() => showTrack(null), t.ttl);
+    if (key === trackKey) return;
+    trackKey = key;
+    for (const el of trackEls) {
+      el.classList.toggle("is-playing", !!t);
+      el.replaceChildren();
+      if (!t) { el.removeAttribute("href"); continue; }
+      if (t.url && el.tagName === "A") { el.href = t.url; el.target = "_blank"; el.rel = "noopener"; }
+      const art = document.createElement(t.artwork ? "img" : "span");
+      art.className = "pulse-track-art";
+      if (t.artwork) { art.src = t.artwork; art.alt = ""; art.loading = "lazy"; } else art.textContent = "\\u266a";
+      const text = document.createElement("span");
+      text.className = "pulse-track-text";
+      const title = document.createElement("span");
+      title.className = "pulse-track-title";
+      title.textContent = t.title;
+      text.append(title);
+      if (t.artist) {
+        const artist = document.createElement("span");
+        artist.className = "pulse-track-artist";
+        artist.textContent = t.artist;
+        text.append(artist);
+      }
+      el.append(art, text);
+      el.title = t.artist ? t.artist + " - " + t.title : t.title;
+    }
+  }
+
+  const render = (bpm, online, via, viewers, track) => els.forEach(el => show(el, bpm, online, via, viewers, track));
 
   let delay = 1000, stale = 0;
   function connect() {
@@ -673,11 +821,19 @@ const EMBED_JS = `(() => {
       let m; try { m = JSON.parse(e.data); } catch { return; }
       if (m.type !== "pulse") return;
       const fresh = m.online && m.bpm != null && (m.age == null || m.age < 20000);
-      render(m.bpm, fresh, m.via);
+      render(m.bpm, fresh, m.via, m.viewers, m.track ?? null);
+      if ("viewers" in m) showViewers(m.viewers);
+      if ("track" in m) showTrack(m.track);
       clearTimeout(stale);
-      if (fresh) stale = setTimeout(() => render(null, false, null), 20000);
+      if (fresh) stale = setTimeout(() => render(null, false, null, m.viewers, null), 20000);
     };
-    ws.onclose = () => { render(null, false, null); setTimeout(connect, delay); delay = Math.min(delay * 2, 30000); };
+    ws.onclose = () => {
+      render(null, false, null, null, null);
+      showViewers(null);
+      showTrack(null);
+      setTimeout(connect, delay);
+      delay = Math.min(delay * 2, 30000);
+    };
   }
   connect();
 })();
@@ -686,7 +842,7 @@ const EMBED_JS = `(() => {
 const HEART_ICON = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23ff3b5c' d='M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z'/%3E%3C/svg%3E";
 
 // ---------------------------------------------------------------------------------------------
-// forbandelse.com - the whole site: one live heartbeat.
+// forbandelse.com - the whole site: one live heartbeat, who's watching, and what's playing.
 const SITE_HTML = `<!doctype html>
 <html lang="en">
 <head>
@@ -694,41 +850,88 @@ const SITE_HTML = `<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>forbandelse</title>
 <meta name="description" content="a heartbeat, live.">
-<meta name="theme-color" content="#111111">
+<meta name="theme-color" content="#0c0c0c">
 <link rel="icon" href="${HEART_ICON}">
 <style>
-  :root { --bg: #111; --num: #aaa; --dim: #777; --faint: #3a3a3a; color-scheme: dark; }
+  :root {
+    --bg: #0c0c0c; --num: #d6d6d6; --text: #a8a8a8; --dim: #6e6e6e; --faint: #2c2c2c; --card: #141414;
+    --red: #ff3b5c; --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+    color-scheme: dark;
+  }
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; }
   body {
-    min-height: 100vh; display: grid; grid-template-rows: 1fr auto;
-    background: var(--bg); color: var(--num);
-    font: 13px/1.6 monospace;
+    min-height: 100vh; min-height: 100dvh; display: grid; grid-template-rows: 1fr auto;
+    background: var(--bg); color: var(--text); font: 13px/1.6 var(--mono);
+    -webkit-font-smoothing: antialiased;
   }
-  main { display: grid; place-items: center; align-content: center; padding: 32px 16px; text-align: center; }
-  .beat { font-size: clamp(64px, 16vw, 128px); font-weight: 400; letter-spacing: normal; line-height: 1; gap: .15em; }
-  .beat .pulse-heart { display: none; }
+  main { display: grid; place-items: center; align-content: center; gap: 22px; padding: 40px 20px; text-align: center; }
+
+  /* the number */
+  .beat { position: relative; font-size: clamp(76px, 19vw, 148px); font-weight: 300; line-height: 1; gap: .12em;
+    letter-spacing: -.03em; color: var(--num); }
+  .beat::before { content: ""; position: absolute; left: 50%; top: 50%; width: 1.9em; height: 1.9em; z-index: -1;
+    transform: translate(-50%, -50%) scale(.9); border-radius: 50%; opacity: 0;
+    background: radial-gradient(closest-side, rgba(255, 59, 92, .16), rgba(255, 59, 92, 0)); }
+  .beat.is-live::before { animation: glow var(--pulse-period, 1s) ease-out infinite; }
+  .beat .pulse-heart { font-size: .26em; align-self: center; margin-right: .25em; letter-spacing: 0; }
   .beat .pulse-bpm { color: var(--num); }
-  .beat .pulse-unit { font-size: 13px; letter-spacing: normal; color: var(--dim); opacity: 1; }
+  .beat .pulse-unit { font-size: 13px; letter-spacing: .08em; color: var(--dim); opacity: 1; }
   .beat.is-offline { opacity: 1; }
-  .beat.is-offline .pulse-bpm { font-size: 13px; color: var(--dim); }
-  .feed { position: absolute; left: -9999px; width: 1px; height: 1px; overflow: hidden; }
-  footer { padding: 22px 16px; text-align: center; color: var(--faint); font-size: 11px; }
+  .beat.is-offline .pulse-heart { display: none; }
+  .beat.is-offline .pulse-bpm { font-size: 13px; letter-spacing: .04em; color: var(--dim); }
+  @keyframes glow { 0% { opacity: 0; transform: translate(-50%, -50%) scale(.85) }
+    14% { opacity: 1; transform: translate(-50%, -50%) scale(1) } 70% { opacity: 0; transform: translate(-50%, -50%) scale(1.08) }
+    100% { opacity: 0 } }
+
+  /* live · watching */
+  .meta { display: flex; align-items: center; justify-content: center; gap: 10px; min-height: 20px; margin: 0;
+    color: var(--dim); font-size: 12px; letter-spacing: .04em; }
+  .meta .live { display: none; align-items: center; gap: 7px; color: var(--text); }
+  .meta .live::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--red);
+    box-shadow: 0 0 0 0 rgba(255, 59, 92, .5); animation: ping 2s ease-out infinite; }
+  body.is-live .meta .live { display: inline-flex; }
+  .meta .sep { display: none; color: var(--faint); }
+  body.is-live .meta [data-pulse-viewers]:not(:empty) { display: inline; }
+  body.is-live .meta .live + .sep:has(+ [data-pulse-viewers]:not(:empty)) { display: inline; }
+  @keyframes ping { 0% { box-shadow: 0 0 0 0 rgba(255, 59, 92, .45) } 70%, 100% { box-shadow: 0 0 0 7px rgba(255, 59, 92, 0) } }
+
+  /* now playing */
+  .track { display: none; align-items: center; gap: 12px; max-width: min(360px, calc(100vw - 40px)); padding: 9px 14px 9px 9px;
+    background: var(--card); border: 1px solid var(--faint); border-radius: 12px; color: var(--text); text-decoration: none;
+    text-align: left; transition: border-color .2s, transform .2s; }
+  .track.is-playing { display: inline-flex; animation: rise .35s ease-out; }
+  a.track[href]:hover, a.track[href]:focus-visible { border-color: #3d3d3d; outline: none; transform: translateY(-1px); }
+  .track .pulse-track-art { flex: none; width: 40px; height: 40px; border-radius: 7px; object-fit: cover;
+    display: grid; place-items: center; background: #1d1d1d; color: var(--dim); font-size: 16px; }
+  .track .pulse-track-text { display: grid; min-width: 0; line-height: 1.45; }
+  .track .pulse-track-title, .track .pulse-track-artist { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .track .pulse-track-title { color: var(--num); }
+  .track .pulse-track-artist { color: var(--dim); font-size: 12px; }
+  .track .label { flex: none; margin-left: 4px; color: var(--dim); font-size: 14px; }
+  .track .label::before { content: "\\266a"; }
+  @keyframes rise { from { opacity: 0; transform: translateY(4px) } to { opacity: 1; transform: none } }
+
+  footer { padding: 22px 16px; text-align: center; color: var(--faint); font-size: 11px; letter-spacing: .04em; }
   .how { font: inherit; color: var(--dim); background: none; border: 0; padding: 4px 6px; margin-left: 6px; cursor: pointer; }
   .how:hover, .how:focus-visible { color: var(--num); outline: none; text-decoration: underline; }
   dialog { width: min(440px, calc(100vw - 32px)); max-height: calc(100vh - 48px); overflow: auto; padding: 24px 24px 18px;
-    background: var(--bg); color: var(--num); border: 1px solid var(--faint); font: 13px/1.7 monospace; }
+    background: var(--bg); color: var(--text); border: 1px solid var(--faint); border-radius: 12px; font: 13px/1.7 var(--mono); }
   dialog::backdrop { background: rgba(0, 0, 0, .7); }
   dialog h2 { margin: 0 0 8px; font: inherit; color: var(--dim); }
   dialog h2 + p, dialog p + h2 { margin-top: 0; }
   dialog p { margin: 0 0 14px; }
   dialog a { color: var(--num); }
   dialog .close { display: block; margin: 6px 0 0 auto; padding: 4px 0 4px 8px; }
+  .feed { position: absolute; left: -9999px; width: 1px; height: 1px; overflow: hidden; }
+  @media (prefers-reduced-motion: reduce) { .beat::before, .meta .live::before, .track { animation: none !important; } }
 </style>
 </head>
 <body>
 <main>
-  <span class="beat" data-pulse data-offline="away"></span>
+  <span class="beat" id="beat" data-pulse data-offline="away"></span>
+  <p class="meta" aria-live="polite"><span class="live">live</span><span class="sep">&middot;</span><span data-pulse-viewers></span></p>
+  <a class="track" data-pulse-track aria-label="now playing"></a>
 </main>
 <!-- live json feed: /api/v1/live.json -->
 <a href="/api/v1/live.json" class="feed" tabindex="-1" aria-hidden="true" rel="nofollow">live feed</a>
@@ -740,7 +943,8 @@ const SITE_HTML = `<!doctype html>
     sending in the background.</p>
   <p>either one sends it to a tiny cloudflare worker, which pushes it to this page live, about every 2 seconds
     while someone's watching. no pulsoid, no fitbit cloud, nothing in between.</p>
-  <p>"away" means neither is connected right now.</p>
+  <p>"away" means neither is connected right now. the song underneath is whatever i'm playing on soundcloud,
+    when i'm sharing it.</p>
   <h2>make your own</h2>
   <p>it's all open source: <a href="https://github.com/aquaticexpectancy/pulseSSS" target="_blank" rel="noopener">github.com/aquaticexpectancy/pulseSSS</a>.
     works with most bluetooth heart-rate straps and watches that can broadcast heart rate. the readme walks
@@ -752,6 +956,7 @@ const SITE_HTML = `<!doctype html>
   document.getElementById("how").onclick = () => dlg.showModal();
   document.getElementById("howclose").onclick = () => dlg.close();
   dlg.addEventListener("click", e => { if (e.target === dlg) dlg.close(); });
+  document.getElementById("beat").addEventListener("pulse", e => document.body.classList.toggle("is-live", e.detail.online));
 </script>
 <script src="/embed.js" defer></script>
 </body>

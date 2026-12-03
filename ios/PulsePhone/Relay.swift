@@ -106,6 +106,18 @@ final class Relay: ObservableObject {
         post(bpm: bpm, track: track)
     }
 
+    /// Hands this relay and the phone key to Scandium (admin panel "link scandium"), which then sends
+    /// what you're playing to the relay itself.
+    func linkScandium(done: @escaping (Bool) -> Void) {
+        guard let base = relayURL, let key = Keychain.read() else { done(false); return }
+        var link = URLComponents()
+        link.scheme = "scandiumpulse"
+        link.host = "pair"
+        link.queryItems = [URLQueryItem(name: "relay", value: base.absoluteString), URLQueryItem(name: "key", value: key)]
+        guard let url = link.url else { done(false); return }
+        UIApplication.shared.open(url) { opened in done(opened) }
+    }
+
     // MARK: - Scrapers and honeypot (relay settings)
 
     func loadShield() { postSettings([:]) }

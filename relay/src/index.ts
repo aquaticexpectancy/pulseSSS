@@ -96,8 +96,13 @@ const PRANK_LINES = [
   "ask next time", "i can see you", "pulselog? more like pulse-flop", "touch grass", "error: too nosy",
 ];
 const PRANK_NUMBERS = [0, 420, 1337, 69, 9001, -1, 3, 300];
+// A harmless animated rainbow "NICE TRY" card, served as the now-playing artwork in prank mode. If a
+// scraper's page renders now-playing art (our own embed.js does: img.src = artwork), they embed this.
+// It is a plain image in the image field - not injected markup - so it can't run code on their page.
+const PRANK_IMAGE = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI1MDAiIGhlaWdodD0iNTAwIiB2aWV3Qm94PSIwIDAgNTAwIDUwMCI+PGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSJnIiB4MT0iMCIgeTE9IjAiIHgyPSIxIiB5Mj0iMSI+PHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjZmYxZTFlIi8+PHN0b3Agb2Zmc2V0PSIuMTciIHN0b3AtY29sb3I9IiNmZjk1MDAiLz48c3RvcCBvZmZzZXQ9Ii4zMyIgc3RvcC1jb2xvcj0iI2ZmZTYwMCIvPjxzdG9wIG9mZnNldD0iLjUiIHN0b3AtY29sb3I9IiMyM2QxNjAiLz48c3RvcCBvZmZzZXQ9Ii42NiIgc3RvcC1jb2xvcj0iIzBhYTVmZiIvPjxzdG9wIG9mZnNldD0iLjgzIiBzdG9wLWNvbG9yPSIjOWI1Y2ZmIi8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjZmYzYmFjIi8+PGFuaW1hdGVUcmFuc2Zvcm0gYXR0cmlidXRlTmFtZT0iZ3JhZGllbnRUcmFuc2Zvcm0iIHR5cGU9InJvdGF0ZSIgZnJvbT0iMCAuNSAuNSIgdG89IjM2MCAuNSAuNSIgZHVyPSI3cyIgcmVwZWF0Q291bnQ9ImluZGVmaW5pdGUiLz48L2xpbmVhckdyYWRpZW50PjwvZGVmcz48cmVjdCB3aWR0aD0iNTAwIiBoZWlnaHQ9IjUwMCIgZmlsbD0idXJsKCNnKSIvPjx0ZXh0IHg9IjI1MCIgeT0iMjMyIiBmb250LWZhbWlseT0ibW9ub3NwYWNlIiBmb250LXNpemU9IjYyIiBmb250LXdlaWdodD0iYm9sZCIgZmlsbD0iI2ZmZiIgdGV4dC1hbmNob3I9Im1pZGRsZSIgc3R5bGU9InBhaW50LW9yZGVyOnN0cm9rZTtzdHJva2U6IzAwMDY7c3Ryb2tlLXdpZHRoOjQiPk5JQ0UgVFJZPC90ZXh0Pjx0ZXh0IHg9IjI1MCIgeT0iMjkyIiBmb250LWZhbWlseT0ibW9ub3NwYWNlIiBmb250LXNpemU9IjI2IiBmaWxsPSIjZmZmIiB0ZXh0LWFuY2hvcj0ibWlkZGxlIiBzdHlsZT0icGFpbnQtb3JkZXI6c3Ryb2tlO3N0cm9rZTojMDAwNjtzdHJva2Utd2lkdGg6MyI+Z2V0IHlvdXIgb3duIGhlYXJ0PC90ZXh0Pjwvc3ZnPg==";
 const RICKROLL = { title: "Never Gonna Give You Up", artist: "Rick Astley",
-  url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", ttl: 600_000, playing: true, duration: 213_000 };
+  url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", artwork: PRANK_IMAGE,
+  ttl: 600_000, playing: true, duration: 213_000 };
 const TRAP_MS = 7 * 24 * 3600_000;   // a caught IP stays caught this long
 const TRAP_SAVE_MS = 60_000;         // persist repeat hits at most this often (storage writes cost)
 const TRAP_MAX = 500;

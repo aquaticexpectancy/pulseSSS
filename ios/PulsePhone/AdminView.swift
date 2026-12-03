@@ -105,6 +105,7 @@ struct AdminView: View {
                     Text("off").tag("off")
                     Text("fake").tag("fake")
                     Text("prank").tag("prank")
+                    Text("climb").tag("climb")
                     Text("block").tag("block")
                 }
                 .pickerStyle(.segmented)
@@ -152,7 +153,7 @@ struct AdminView: View {
                 Text(error).foregroundColor(Look.text)
             }
         } header: { header("scrapers") } footer: {
-            footer("fake: scripts and bots reading your feed get a made-up heart rate that looks real. prank: they get rotating messages and silly numbers instead of a bpm, 9999 viewers and a rickroll as now playing. block: they get nothing. honeypot: a hidden link only bots follow. anyone who opens it is caught for 7 days and gets fake data everywhere (nothing, if block is on).")
+            footer("fake: scripts and bots reading your feed get a made-up heart rate that looks real. prank: rotating messages and silly numbers, 9999 viewers and a rickroll as now playing. climb: a believable heart rate that only ever goes up (works even if they read it as a number). block: they get nothing. honeypot: a hidden link only bots follow. anyone who opens it is caught for 7 days and gets fake data everywhere (nothing, if block is on).")
         }
     }
 

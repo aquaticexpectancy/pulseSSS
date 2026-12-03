@@ -16,9 +16,9 @@
 // Scrapers (set from the phone's admin panel, off by default):
 //   Requests to /now and /live that look scripted (bot user agent, no browser headers, or a page on
 //   another site) count as scrapers. "fake" serves them a made-up heart rate that looks real; "block"
-//   refuses them. "prank" serves rotating text (yours or built-in) and silly numbers instead of a bpm,
-//   9999 viewers and a rickroll as now playing. pulseSSS on the PC sends PUSH_TOKEN on /live and is
-//   never treated as one.
+//   refuses them. "prank" serves rotating text (yours or built-in) and silly numbers, 9999 viewers and
+//   a rickroll as now playing. "climb" serves a believable heart rate that only ever goes up (survives
+//   a scraper that parses it as a number). pulseSSS on the PC sends PUSH_TOKEN on /live, never a scraper.
 //   Honeypot: a hidden link on the site and paths robots.txt forbids. Only bots open them; their IP is
 //   caught for 7 days and gets fake data (or nothing, in block mode) everywhere.
 //   ALLOWED_ORIGINS (comma-separated, e.g. "https://myblog.com") lists other sites allowed to embed.
@@ -77,9 +77,9 @@ const TRACK_PHONE_MS = 45_000;     // the phone's typed track rides along with e
 export type PushResult = { ok: boolean; viewers: number; every: number };
 
 // ---------- scrapers ----------
-type ScraperMode = "off" | "fake" | "prank" | "block";
+type ScraperMode = "off" | "fake" | "prank" | "climb" | "block";
 /** `prank`: your own line for prank mode (plain text); empty = the built-in ones. */
-type Shield = { scrapers: ScraperMode; honeypot: boolean; prank: string };
+type Shield = { scrapers: ScraperMode; honeypot: boolean; prank: string; climbStart?: number };
 /** What a scraper gets: like a pulse message, but in prank mode `bpm` can be text. */
 type Bait = Omit<Snapshot, "bpm"> & { bpm: number | string | null };
 type Trap = { at: number; until: number; hits: number; ua: string; country: string };
@@ -130,6 +130,15 @@ function prankSnapshot(line: string): Bait {
   else bpm = PRANK_LINES[turn % PRANK_LINES.length];
   const position = (Date.now() % RICKROLL.duration);
   return { type: "pulse", bpm, online: true, age: 0, via: "pc", viewers: 9999, track: { ...RICKROLL, position } };
+}
+
+const CLIMB_BASE = 72;        // where the runaway heart rate starts
+const CLIMB_STEP_MS = 2_000;  // +1 bpm every this long, forever (never comes back down)
+
+/** climb mode: a believable number that only ever goes up since `start`. Survives his parseInt. */
+function climbSnapshot(start: number): Bait {
+  const bpm = Math.min(99_999, CLIMB_BASE + Math.floor(Math.max(0, Date.now() - start) / CLIMB_STEP_MS));
+  return { type: "pulse", bpm, online: true, age: 300 + (Date.now() % 1400), via: "pc" };
 }
 
 /** Prank text goes into other people's pages: keep it short plain text with nothing HTML-ish in it. */
@@ -515,17 +524,20 @@ export class Pulse extends DurableObject<Env> {
 
   /** What a visitor to /now or /live gets: the real feed, a fake one, or nothing. */
   /** Fake data for a scraper; prank mode overrides plain fake (trapped IPs included). */
-  private bait(action: "fake" | "prank"): Bait {
+  private bait(action: "fake" | "prank" | "climb"): Bait {
     const shield = this.shield ?? SHIELD_DEFAULT;
-    return action === "prank" || shield.scrapers === "prank" ? prankSnapshot(shield.prank) : fakeSnapshot();
+    const mode = action === "fake" ? shield.scrapers : action;  // trapped IPs follow the current mode
+    if (mode === "prank") return prankSnapshot(shield.prank);
+    if (mode === "climb") return climbSnapshot(shield.climbStart ?? Date.now());
+    return fakeSnapshot();
   }
 
-  private async actionFor(v: Visitor): Promise<"real" | "fake" | "prank" | "block"> {
+  private async actionFor(v: Visitor): Promise<"real" | "fake" | "prank" | "climb" | "block"> {
     if (v.trusted) return "real";
     const shield = await this.loadShield();
     if (shield.honeypot && v.ip) {
       const t = (await this.loadTrapped())[v.ip];
-      if (t && t.until > Date.now()) return shield.scrapers === "block" || shield.scrapers === "prank" ? shield.scrapers : "fake";
+      if (t && t.until > Date.now()) return shield.scrapers === "off" ? "fake" : shield.scrapers;
     }
     if (v.scripted && shield.scrapers !== "off") {
       console.log(`scraper (${shield.scrapers}): ${v.ip} ${v.country} ${v.ua.slice(0, 80)}`);
@@ -572,7 +584,10 @@ export class Pulse extends DurableObject<Env> {
     const shield = await this.loadShield();
     const trapped = await this.loadTrapped();
     let dirty = false;
-    if (change.scrapers === "off" || change.scrapers === "fake" || change.scrapers === "prank" || change.scrapers === "block") {
+    if (change.scrapers === "off" || change.scrapers === "fake" || change.scrapers === "prank"
+        || change.scrapers === "climb" || change.scrapers === "block") {
+      // Start (or restart) the climb when switching into it, so it begins at the base each time.
+      if (change.scrapers === "climb" && shield.scrapers !== "climb") shield.climbStart = Date.now();
       shield.scrapers = change.scrapers;
       dirty = true;
     }
@@ -622,7 +637,7 @@ export class Pulse extends DurableObject<Env> {
       try { v = JSON.parse(request.headers.get("X-Pulse-Visitor") ?? ""); } catch { return new Response("Bad request", { status: 400 }); }
       const action = await this.actionFor(v);
       if (action === "block") return new Response("Forbidden", { status: 403 });
-      if (action === "fake" || action === "prank") role = "decoy";
+      if (action === "fake" || action === "prank" || action === "climb") role = "decoy";
       trusted = v.trusted;
     }
     const [client, server] = Object.values(new WebSocketPair());

@@ -48,7 +48,7 @@ type Reading = { bpm: number | null; t: number; online: boolean };
 type Via = "pc" | "phone" | "pulsoid" | null;
 type Snapshot = {
   type: "pulse"; bpm: number | null; online: boolean; age: number | null; via: Via;
-  viewers?: number; track?: PublicTrack | null;
+  viewers?: number; countries?: [string, number][]; track?: PublicTrack | null;
 };
 /** Now playing. `until` is when it lapses unless refreshed (Scandium re-sends every 60 s while playing).
  *  `position` (ms) was the playback position at time `at`; it keeps counting while `playing`. */
@@ -205,6 +205,17 @@ export class Pulse extends DurableObject<Env> {
     return this.viewers(except).filter(ws => !this.ctx.getTags(ws).includes("pc")).length;
   }
 
+  /** Countries of the people watching (viewer sockets minus the PC), most first. No IPs, no cities. */
+  private publicCountries(except?: WebSocket): [string, number][] {
+    const count: Record<string, number> = {};
+    for (const ws of this.viewers(except)) {
+      if (this.ctx.getTags(ws).includes("pc")) continue;
+      const cc = (ws.deserializeAttachment() as { c?: string } | null)?.c;
+      if (cc && /^[A-Z]{2}$/.test(cc)) count[cc] = (count[cc] ?? 0) + 1;
+    }
+    return Object.entries(count).sort((a, b) => b[1] - a[1]).slice(0, 8);
+  }
+
   private publicTrack(): PublicTrack | null {
     const t = this.track;
     const ttl = t ? t.until - Date.now() : 0;
@@ -221,7 +232,7 @@ export class Pulse extends DurableObject<Env> {
 
   /** Adds the watching count and now playing to a pulse message. */
   private dress(msg: Snapshot, except?: WebSocket): Snapshot {
-    return { ...msg, viewers: this.publicViewers(except), track: this.publicTrack() };
+    return { ...msg, viewers: this.publicViewers(except), countries: this.publicCountries(except), track: this.publicTrack() };
   }
 
   // The latest PC reading lives on the source socket's attachment, which survives hibernation.
@@ -631,6 +642,7 @@ export class Pulse extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     let role: "source" | "viewer" | "decoy" = new URL(request.url).pathname === "/source" ? "source" : "viewer";
     let trusted = false;
+    let country = "";
     if (role === "viewer") {
       // The Worker always sets this header (overwriting anything the client sent).
       let v: Visitor;
@@ -639,6 +651,7 @@ export class Pulse extends DurableObject<Env> {
       if (action === "block") return new Response("Forbidden", { status: 403 });
       if (action === "fake" || action === "prank" || action === "climb") role = "decoy";
       trusted = v.trusted;
+      country = v.country;
     }
     const [client, server] = Object.values(new WebSocketPair());
     if (role === "source") {
@@ -647,6 +660,8 @@ export class Pulse extends DurableObject<Env> {
     }
     // pulseSSS on the PC reads the feed too; tag it so it isn't counted as someone watching.
     this.ctx.acceptWebSocket(server, role === "viewer" && trusted ? [role, "pc"] : [role]);
+    // Remember just the viewer's country (for "watching from 🇩🇰"), never their IP.
+    if (role === "viewer" && !trusted) server.serializeAttachment({ c: country });
     if (role === "decoy") {
       // Not counted as a viewer, so a scraper doesn't keep pulseSSS and the phone streaming.
       server.send(JSON.stringify(this.bait("fake")));
@@ -813,7 +828,8 @@ export default {
 // Renders: <span class="pulse is-live"><span class="pulse-heart">♥</span><span class="pulse-bpm">76</span>
 //          <span class="pulse-unit">bpm</span></span>. Default styles use :where() so your CSS wins.
 // Options on the element: data-offline="away" (offline text), data-unit="bpm".
-// Also fills <span data-pulse-viewers></span> ("3 watching") and <a data-pulse-track></a> (now playing,
+// Also fills <span data-pulse-viewers></span> ("3 watching"), <span data-pulse-countries></span> (flag
+// emoji of where viewers are) and <a data-pulse-track></a> (now playing,
 // gets class is-playing while there is one).
 // Each data-pulse element fires a "pulse" event: e.detail.bpm / .online / .via / .viewers / .track.
 const EMBED_JS = `(() => {
@@ -829,7 +845,7 @@ const EMBED_JS = `(() => {
 :where(.pulse-unit) { opacity: .65; font-size: .75em; }
 :where(.pulse.is-offline) { opacity: .5; }
 :where(.pulse.is-offline .pulse-heart) { filter: grayscale(1); }
-:where([data-pulse-track]:not(.is-playing)), :where([data-pulse-viewers]:empty), :where(.pulse-track-progress[hidden]) { display: none; }
+:where([data-pulse-track]:not(.is-playing)), :where([data-pulse-viewers]:empty), :where([data-pulse-countries]:empty), :where(.pulse-track-progress[hidden]) { display: none; }
 :where(.pulse-track-progress) { display: flex; align-items: center; gap: .6em; font-size: .85em; font-variant-numeric: tabular-nums; }
 :where(.pulse-track-bar) { flex: 1; height: 3px; border-radius: 2px; background: rgba(128, 128, 128, .3); overflow: hidden; }
 :where(.pulse-track-fill) { display: block; height: 100%; width: 0; background: currentColor; }
@@ -841,8 +857,9 @@ const EMBED_JS = `(() => {
 
   const els = [...document.querySelectorAll("[data-pulse]")].filter(el => !el.dataset.pulseReady);
   const viewerEls = [...document.querySelectorAll("[data-pulse-viewers]")];
+  const countryEls = [...document.querySelectorAll("[data-pulse-countries]")];
   const trackEls = [...document.querySelectorAll("[data-pulse-track]")];
-  if (!els.length && !viewerEls.length && !trackEls.length) return;
+  if (!els.length && !viewerEls.length && !countryEls.length && !trackEls.length) return;
   for (const el of els) {
     el.dataset.pulseReady = "1";
     el.classList.add("pulse", "is-offline");
@@ -850,7 +867,7 @@ const EMBED_JS = `(() => {
     show(el, null, false, null, null, null);
   }
 
-  function show(el, bpm, online, via, viewers, track) {
+  function show(el, bpm, online, via, viewers, track, countries) {
     const live = online && bpm != null;
     el.classList.toggle("is-live", live);
     el.classList.toggle("is-offline", !live);
@@ -858,11 +875,17 @@ const EMBED_JS = `(() => {
     el.querySelector(".pulse-unit").textContent = live ? (el.dataset.unit ?? "bpm") : "";
     if (live) el.style.setProperty("--pulse-period", (60 / Math.max(bpm, 30)).toFixed(3) + "s");
     el.setAttribute("title", live ? bpm + " bpm, live" : "heart rate offline");
-    el.dispatchEvent(new CustomEvent("pulse", { detail: { bpm: live ? bpm : null, online: live, via: live ? via : null, viewers, track } }));
+    el.dispatchEvent(new CustomEvent("pulse", { detail: { bpm: live ? bpm : null, online: live, via: live ? via : null, viewers, track, countries } }));
   }
 
   function showViewers(n) {
     for (const el of viewerEls) el.textContent = typeof n === "number" && n > 0 ? n + " watching" : "";
+  }
+
+  const flag = cc => /^[A-Z]{2}$/.test(cc) ? cc.replace(/./g, c => String.fromCodePoint(127397 + c.charCodeAt(0))) : "";
+  function showCountries(list) {
+    const flags = Array.isArray(list) ? list.map(x => flag(x[0])).filter(Boolean).join(" ") : "";
+    for (const el of countryEls) el.textContent = flags;
   }
 
   // Playback position: counted forward locally between messages while playing.
@@ -937,7 +960,7 @@ const EMBED_JS = `(() => {
     }
   }
 
-  const render = (bpm, online, via, viewers, track) => els.forEach(el => show(el, bpm, online, via, viewers, track));
+  const render = (bpm, online, via, viewers, track, countries) => els.forEach(el => show(el, bpm, online, via, viewers, track, countries));
 
   let delay = 1000, stale = 0;
   function connect() {
@@ -947,15 +970,17 @@ const EMBED_JS = `(() => {
       let m; try { m = JSON.parse(e.data); } catch { return; }
       if (m.type !== "pulse") return;
       const fresh = m.online && m.bpm != null && (m.age == null || m.age < 20000);
-      render(m.bpm, fresh, m.via, m.viewers, m.track ?? null);
+      render(m.bpm, fresh, m.via, m.viewers, m.track ?? null, m.countries ?? null);
       if ("viewers" in m) showViewers(m.viewers);
+      if ("countries" in m) showCountries(m.countries);
       if ("track" in m) showTrack(m.track);
       clearTimeout(stale);
-      if (fresh) stale = setTimeout(() => render(null, false, null, m.viewers, null), 20000);
+      if (fresh) stale = setTimeout(() => render(null, false, null, m.viewers, null, m.countries ?? null), 20000);
     };
     ws.onclose = () => {
-      render(null, false, null, null, null);
+      render(null, false, null, null, null, null);
       showViewers(null);
+      showCountries(null);
       showTrack(null);
       setTimeout(connect, delay);
       delay = Math.min(delay * 2, 30000);
@@ -1020,6 +1045,8 @@ const SITE_HTML = `<!doctype html>
   .meta .sep { display: none; color: var(--faint); }
   body.is-live .meta [data-pulse-viewers]:not(:empty) { display: inline; }
   body.is-live .meta .live + .sep:has(+ [data-pulse-viewers]:not(:empty)) { display: inline; }
+  .meta .flags { letter-spacing: 2px; }
+  body:not(.is-live) .meta .flags { display: none; }
   @keyframes ping { 0% { box-shadow: 0 0 0 0 rgba(255, 59, 92, .45) } 70%, 100% { box-shadow: 0 0 0 7px rgba(255, 59, 92, 0) } }
 
   /* now playing */
@@ -1062,7 +1089,7 @@ const SITE_HTML = `<!doctype html>
 <body>
 <main>
   <span class="beat" id="beat" data-pulse data-offline="away"></span>
-  <p class="meta" aria-live="polite"><span class="live">live</span><span class="sep">&middot;</span><span data-pulse-viewers></span></p>
+  <p class="meta" aria-live="polite"><span class="live">live</span><span class="sep">&middot;</span><span data-pulse-viewers></span><span class="flags" data-pulse-countries></span></p>
   <a class="track" data-pulse-track aria-label="now playing"></a>
 </main>
 <!-- live json feed: /api/v1/live.json -->

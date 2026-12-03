@@ -48,9 +48,16 @@ type Snapshot = {
   type: "pulse"; bpm: number | null; online: boolean; age: number | null; via: Via;
   viewers?: number; track?: PublicTrack | null;
 };
-/** Now playing. `until` is when it lapses unless refreshed (Scandium re-sends every 60 s). */
-type NowPlaying = { title: string; artist: string; url?: string; artwork?: string; until: number; via: "scandium" | "phone" };
-type PublicTrack = { title: string; artist: string; url?: string; artwork?: string; ttl: number };
+/** Now playing. `until` is when it lapses unless refreshed (Scandium re-sends every 60 s while playing).
+ *  `position` (ms) was the playback position at time `at`; it keeps counting while `playing`. */
+type NowPlaying = {
+  title: string; artist: string; url?: string; artwork?: string; until: number; via: "scandium" | "phone";
+  playing?: boolean; duration?: number; position?: number; at?: number;
+};
+type PublicTrack = {
+  title: string; artist: string; url?: string; artwork?: string; ttl: number;
+  playing: boolean; duration: number | null; position: number | null;
+};
 
 const EMPTY: Reading = { bpm: null, t: 0, online: false };
 const OFFLINE: Snapshot = { type: "pulse", bpm: null, online: false, age: null, via: null };
@@ -62,6 +69,7 @@ const PHONE_SAVE_MS = 20_000;     // persist the phone's reading at most this of
 const PHONE_EVERY_WATCHED = 2;    // seconds between phone posts while someone is watching
 const PHONE_EVERY_IDLE = 15;
 const TRACK_SCANDIUM_MS = 150_000; // Scandium heartbeats every 60 s while playing
+const TRACK_PAUSED_MS = 15 * 60_000; // a paused track stays up this long (iOS stops Scandium soon after pausing)
 const TRACK_PHONE_MS = 45_000;     // the phone's typed track rides along with each push (every 2-15 s)
 
 export type PushResult = { ok: boolean; viewers: number; every: number };
@@ -158,7 +166,14 @@ export class Pulse extends DurableObject<Env> {
     const t = this.track;
     const ttl = t ? t.until - Date.now() : 0;
     if (!t || ttl <= 0) return null;
-    return { title: t.title, artist: t.artist, url: t.url, artwork: t.artwork, ttl };
+    const playing = t.playing ?? true;
+    let position: number | null = null;
+    if (typeof t.position === "number" && typeof t.at === "number") {
+      position = t.position + (playing ? Date.now() - t.at : 0);
+      if (t.duration) position = Math.min(position, t.duration);
+    }
+    return { title: t.title, artist: t.artist, url: t.url, artwork: t.artwork, ttl,
+      playing, duration: t.duration ?? null, position };
   }
 
   /** Adds the watching count and now playing to a pulse message. */
@@ -421,17 +436,26 @@ export class Pulse extends DurableObject<Env> {
       } catch { return undefined; }
     };
     const title = str(body.title, 160);
-    if (body.playing === true && title) {
+    const ms = (v: unknown) => (typeof v === "number" && v >= 0 && v < 24 * 3600_000 ? Math.round(v) : undefined);
+    if (title) {
+      // Playing, or paused (still loaded). No title = stopped, which clears it below.
+      const playing = body.playing === true;
+      const now = Date.now();
+      const prev = this.publicTrack();
       const next: NowPlaying = {
         title,
         artist: str(body.artist, 80),
         url: https(body.url, /(^|\.)soundcloud\.com$/),
         artwork: https(body.artwork, /(^|\.)sndcdn\.com$/),
-        until: Date.now() + TRACK_SCANDIUM_MS,
+        until: now + (playing ? TRACK_SCANDIUM_MS : TRACK_PAUSED_MS),
         via: "scandium",
+        playing, duration: ms(body.duration), position: ms(body.position), at: now,
       };
-      const changed = this.track?.title !== next.title || this.track?.artist !== next.artist || !this.publicTrack();
       await this.saveTrack(next);
+      // Heartbeats that only confirm what viewers already show don't need a broadcast.
+      const drift = prev?.position != null && next.position != null ? Math.abs(prev.position - next.position) : Infinity;
+      const changed = !prev || prev.title !== next.title || prev.artist !== next.artist
+        || prev.playing !== playing || drift > 2_000;
       if (changed) this.broadcast(this.bare());
     } else if (this.track?.via === "scandium") {
       await this.saveTrack(null);
@@ -746,7 +770,10 @@ const EMBED_JS = `(() => {
 :where(.pulse-unit) { opacity: .65; font-size: .75em; }
 :where(.pulse.is-offline) { opacity: .5; }
 :where(.pulse.is-offline .pulse-heart) { filter: grayscale(1); }
-:where([data-pulse-track]:not(.is-playing)), :where([data-pulse-viewers]:empty) { display: none; }
+:where([data-pulse-track]:not(.is-playing)), :where([data-pulse-viewers]:empty), :where(.pulse-track-progress[hidden]) { display: none; }
+:where(.pulse-track-progress) { display: flex; align-items: center; gap: .6em; font-size: .85em; font-variant-numeric: tabular-nums; }
+:where(.pulse-track-bar) { flex: 1; height: 3px; border-radius: 2px; background: rgba(128, 128, 128, .3); overflow: hidden; }
+:where(.pulse-track-fill) { display: block; height: 100%; width: 0; background: currentColor; }
 @keyframes pulse-beat { 0% { transform: scale(1) } 12% { transform: scale(1.25) } 24% { transform: scale(1) }
   36% { transform: scale(1.1) } 55% { transform: scale(1) } }
 @media (prefers-reduced-motion: reduce) { .pulse-heart { animation: none !important; } }\`;
@@ -779,12 +806,40 @@ const EMBED_JS = `(() => {
     for (const el of viewerEls) el.textContent = typeof n === "number" && n > 0 ? n + " watching" : "";
   }
 
-  let trackTimer = 0, trackKey = "";
+  // Playback position: counted forward locally between messages while playing.
+  let trackTimer = 0, trackKey = "", prog = null, tick = 0;
+  const fmt = ms => { const s = Math.max(0, Math.floor(ms / 1000)); return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); };
+  function paintProgress() {
+    let pos = 0;
+    if (prog) {
+      pos = prog.position + (prog.playing ? Date.now() - prog.at : 0);
+      if (prog.duration) pos = Math.min(pos, prog.duration);
+    }
+    for (const el of trackEls) {
+      const row = el.querySelector(".pulse-track-progress");
+      if (!row) continue;
+      row.hidden = !prog;
+      if (!prog) continue;
+      row.querySelector(".pulse-track-fill").style.width = prog.duration ? (100 * pos / prog.duration).toFixed(2) + "%" : "0%";
+      row.querySelector(".pulse-track-time").textContent =
+        (prog.playing ? "" : "paused \\u00b7 ") + fmt(pos) + (prog.duration ? " / " + fmt(prog.duration) : "");
+    }
+  }
+
   function showTrack(t) {
     clearTimeout(trackTimer);
+    clearInterval(tick);
     const key = t ? t.title + "\\n" + t.artist + "\\n" + (t.artwork || "") : "";
     if (t && t.ttl > 0) trackTimer = setTimeout(() => showTrack(null), t.ttl);
-    if (key === trackKey) return;
+    prog = t && typeof t.position === "number"
+      ? { position: t.position, duration: t.duration || 0, playing: t.playing !== false, at: Date.now() } : null;
+    for (const el of trackEls) el.classList.toggle("is-paused", !!t && t.playing === false);
+    if (key !== trackKey) buildTrack(t, key);
+    paintProgress();
+    if (prog && prog.playing) tick = setInterval(paintProgress, 500);
+  }
+
+  function buildTrack(t, key) {
     trackKey = key;
     for (const el of trackEls) {
       el.classList.toggle("is-playing", !!t);
@@ -806,6 +861,18 @@ const EMBED_JS = `(() => {
         artist.textContent = t.artist;
         text.append(artist);
       }
+      const row = document.createElement("span");
+      row.className = "pulse-track-progress";
+      row.hidden = true;
+      const bar = document.createElement("span");
+      bar.className = "pulse-track-bar";
+      const fill = document.createElement("span");
+      fill.className = "pulse-track-fill";
+      bar.append(fill);
+      const time = document.createElement("span");
+      time.className = "pulse-track-time";
+      row.append(bar, time);
+      text.append(row);
       el.append(art, text);
       el.title = t.artist ? t.artist + " - " + t.title : t.title;
     }
@@ -897,17 +964,23 @@ const SITE_HTML = `<!doctype html>
   @keyframes ping { 0% { box-shadow: 0 0 0 0 rgba(255, 59, 92, .45) } 70%, 100% { box-shadow: 0 0 0 7px rgba(255, 59, 92, 0) } }
 
   /* now playing */
-  .track { display: none; align-items: center; gap: 12px; max-width: min(360px, calc(100vw - 40px)); padding: 9px 14px 9px 9px;
+  .track { display: none; align-items: center; gap: 12px; width: min(340px, calc(100vw - 40px)); padding: 9px 14px 9px 9px;
     background: var(--card); border: 1px solid var(--faint); border-radius: 12px; color: var(--text); text-decoration: none;
     text-align: left; transition: border-color .2s, transform .2s; }
   .track.is-playing { display: inline-flex; animation: rise .35s ease-out; }
   a.track[href]:hover, a.track[href]:focus-visible { border-color: #3d3d3d; outline: none; transform: translateY(-1px); }
   .track .pulse-track-art { flex: none; width: 40px; height: 40px; border-radius: 7px; object-fit: cover;
     display: grid; place-items: center; background: #1d1d1d; color: var(--dim); font-size: 16px; }
-  .track .pulse-track-text { display: grid; min-width: 0; line-height: 1.45; }
+  .track .pulse-track-text { display: grid; flex: 1; min-width: 0; line-height: 1.45; }
   .track .pulse-track-title, .track .pulse-track-artist { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .track .pulse-track-title { color: var(--num); }
   .track .pulse-track-artist { color: var(--dim); font-size: 12px; }
+  .track .pulse-track-progress { margin-top: 5px; gap: 9px; color: var(--dim); font-size: 11px; }
+  .track .pulse-track-bar { height: 3px; background: #262626; }
+  .track .pulse-track-fill { background: var(--num); transition: width .5s linear; }
+  .track.is-paused .pulse-track-fill { background: var(--dim); }
+  .track.is-paused .pulse-track-art { opacity: .55; }
+  .track.is-paused .pulse-track-title { color: var(--text); }
   .track .label { flex: none; margin-left: 4px; color: var(--dim); font-size: 14px; }
   .track .label::before { content: "\\266a"; }
   @keyframes rise { from { opacity: 0; transform: translateY(4px) } to { opacity: 1; transform: none } }

@@ -884,8 +884,10 @@ const EMBED_JS = `(() => {
 
   const flag = cc => /^[A-Z]{2}$/.test(cc) ? cc.replace(/./g, c => String.fromCodePoint(127397 + c.charCodeAt(0))) : "";
   function showCountries(list) {
-    const flags = Array.isArray(list) ? list.map(x => flag(x[0])).filter(Boolean).join(" ") : "";
-    for (const el of countryEls) el.textContent = flags;
+    const parts = Array.isArray(list)
+      ? list.map(x => { const f = flag(x[0]); return f ? (x[1] > 1 ? f + "×" + x[1] : f) : ""; }).filter(Boolean)
+      : [];
+    for (const el of countryEls) el.textContent = parts.join(" ");
   }
 
   // Playback position: counted forward locally between messages while playing.
